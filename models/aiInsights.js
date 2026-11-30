@@ -65,6 +65,7 @@ const itemStatusSchema = new mongoose.Schema(
         "discount-removed",
         "discount-applied",
         "freebie-created",
+        null,
       ],
       default: null,
     },

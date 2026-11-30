@@ -58,6 +58,7 @@ const validateFeedbackBody = (body) => {
     styleTitle,
     optionIndex,
     message,
+    editedMessage,
     decision,
     rejectionReason,
   } = body || {};
@@ -84,6 +85,15 @@ const validateFeedbackBody = (body) => {
     message.trim().length > MAX_MESSAGE_LENGTH
   ) {
     return "INVALID_MESSAGE";
+  }
+
+  if (
+    editedMessage != null &&
+    (typeof editedMessage !== "string" ||
+      !editedMessage.trim() ||
+      editedMessage.trim().length > MAX_MESSAGE_LENGTH)
+  ) {
+    return "INVALID_EDITED_MESSAGE";
   }
 
   if (!["approved", "disapproved"].includes(decision)) {
@@ -163,7 +173,7 @@ const customerRetentionFeedbackController = {
           .sort({ updatedAt: -1 })
           .limit(8)
           .select(
-            "message styleId styleTitle style periodKind periodId updatedAt",
+            "message editedMessage styleId styleTitle style periodKind periodId updatedAt",
           )
           .lean(),
 
@@ -294,10 +304,20 @@ const customerRetentionFeedbackController = {
           .trim()
           .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-        filter.message = {
-          $regex: escapedSearch,
-          $options: "i",
-        };
+        filter.$or = [
+          {
+            message: {
+              $regex: escapedSearch,
+              $options: "i",
+            },
+          },
+          {
+            editedMessage: {
+              $regex: escapedSearch,
+              $options: "i",
+            },
+          },
+        ];
       }
 
       const skip = (page - 1) * limit;
@@ -308,7 +328,7 @@ const customerRetentionFeedbackController = {
           .skip(skip)
           .limit(limit)
           .select(
-            "messageId message decision rejectionReason styleId styleTitle style periodKind periodId updatedAt createdAt",
+            "messageId message editedMessage decision rejectionReason styleId styleTitle style periodKind periodId updatedAt createdAt",
           )
           .lean(),
 
@@ -373,6 +393,7 @@ const customerRetentionFeedbackController = {
         styleTitle,
         optionIndex,
         message,
+        editedMessage,
         decision,
         rejectionReason,
         style,
@@ -400,6 +421,11 @@ const customerRetentionFeedbackController = {
             styleTitle: styleTitle.trim(),
             optionIndex,
             message: message.trim(),
+            editedMessage:
+              decision === "approved" &&
+              editedMessage?.trim() !== message.trim()
+                ? editedMessage.trim()
+                : null,
             decision,
             rejectionReason:
               decision === "disapproved"

@@ -63,6 +63,14 @@ const customerRetentionFeedbackSchema = new mongoose.Schema(
       trim: true,
     },
 
+    // Administrator's edited version, saved only when approved.
+    // Null means the original suggestion was approved unchanged.
+    editedMessage: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+
     // Current decision for this message.
     decision: {
       type: String,
