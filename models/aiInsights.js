@@ -13,10 +13,10 @@ const { PERIOD_KINDS } = require("../helpers/analyticsPeriods");
  *   aiInsights       "what did we say about September?"  never expires
  *
  * September's figures are final. An insight about them does not go stale, so
- * expiring it would mean paying a provider again for the same answer — which is
- * the whole reason this collection exists. `aiInsightCache` stays as it is for
- * the callers that really are about current data: the sales forecast and the
- * offer scheduler.
+ * expiring it would mean paying a provider again for the same answer — which
+ * is the whole reason this collection exists. `aiInsightCache` stays as it is
+ * for the callers that really are about current data: the sales forecast and
+ * the offer scheduler.
  *
  * ── Why `promptVersion` is part of the identity ───────────────────────────────
  * With no expiry, a stored answer outlives the prompt that produced it. Without
@@ -173,6 +173,22 @@ const aiInsightsSchema = new mongoose.Schema(
     },
 
     /**
+     * What kind of result this document contains.
+     *
+     * - insight: normal AI-generated section analysis.
+     * - guidance: AI-generated explanation for insufficient period data.
+     * - empty: analysis ran successfully but found nothing actionable.
+     *
+     * Defaults to "insight" for compatibility with existing documents and
+     * write operations.
+     */
+    resultType: {
+      type: String,
+      enum: ["insight", "empty_state_guidance"],
+      default: "insight",
+    },
+
+    /**
      * The cards, as their own array rather than inside the answer blob.
      *
      * This is what makes "generate more" a single atomic `$push` instead of a
@@ -197,10 +213,10 @@ const aiInsightsSchema = new mongoose.Schema(
     /**
      * The figures the answer was based on — order count, revenue, items sold.
      *
-     * Supplied by the caller, which is the side that read the reports. Stored so
-     * a stored insight stays explicable months later ("based on 1,240 orders"),
-     * and so an odd-looking answer can be checked against what it was given
-     * rather than guessed about.
+     * Supplied by the caller, which is the side that read the reports. Stored
+     * so a stored insight stays explicable months later ("based on 1,240
+     * orders"), and so an odd-looking answer can be checked against what it
+     * was given rather than guessed about.
      */
     basis: {
       type: mongoose.Schema.Types.Mixed,
@@ -276,8 +292,8 @@ const aiInsightsSchema = new mongoose.Schema(
  *
  * Also the read path: a compound index serves queries on its own prefix, so
  * this one index answers "every section for this business and period" and
- * "every monthly insight for this business" as well. No second index needed for
- * the page load.
+ * "every monthly insight for this business" as well. No second index needed
+ * for the page load.
  */
 aiInsightsSchema.index(
   { businessId: 1, periodKind: 1, periodId: 1, section: 1, promptVersion: 1 },
@@ -292,25 +308,6 @@ aiInsightsSchema.index(
 aiInsightsSchema.index({ businessId: 1, periodKind: 1, periodStart: -1 });
 
 /** The shape that leaves the server, matching what the frontend already reads. */
-// aiInsightsSchema.methods.formatted = function () {
-//   return {
-//     period: { kind: this.periodKind, id: this.periodId },
-//     section: this.section,
-//     promptVersion: this.promptVersion,
-//     items: this.items ?? [],
-//     ...(this.extra ?? {}),
-//     basis: this.basis ?? null,
-//     model: this.model,
-//     provider: this.provider,
-//     generatedAt: this.generatedAt?.toISOString() ?? null,
-//     revision: this.revision,
-//     batches: this.batches,
-//     noMore: this.noMore,
-//     /** Nothing was spent answering this request. */
-//     stored: true,
-//   };
-// };
-
 aiInsightsSchema.methods.formatted = function () {
   const statusesById = new Map(
     (this.itemStatuses ?? []).map((entry) => [entry.suggestionId, entry]),
@@ -373,6 +370,7 @@ aiInsightsSchema.methods.formatted = function () {
     period: { kind: this.periodKind, id: this.periodId },
     section: this.section,
     promptVersion: this.promptVersion,
+    resultType: this.resultType ?? "insight",
     items,
     ...(this.extra ?? {}),
     basis: this.basis ?? null,

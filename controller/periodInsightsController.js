@@ -341,9 +341,18 @@ const periodInsightsController = {
        * This prevents paying for a further batch that the save would refuse.
        */
       const mode = req.body?.mode ?? "ensure";
+      const purpose = req.body?.purpose ?? "insight";
 
       if (!["ensure", "regenerate", "more"].includes(mode)) {
         return aiFail(res, 400, "INVALID_MODE");
+      }
+
+      if (!["insight", "empty_state_guidance"].includes(purpose)) {
+        return aiFail(res, 400, "INVALID_PURPOSE");
+      }
+
+      if (purpose === "empty_state_guidance" && mode === "more") {
+        return aiFail(res, 400, "MORE_NOT_SUPPORTED");
       }
 
       if (mode === "more") {
@@ -360,6 +369,10 @@ const periodInsightsController = {
 
         if (!existing) {
           return aiFail(res, 404, "NOTHING_TO_EXTEND");
+        }
+
+        if (existing.resultType === "empty_state_guidance") {
+          return aiFail(res, 400, "MORE_NOT_SUPPORTED");
         }
 
         if (existing.noMore) {
@@ -424,6 +437,7 @@ const periodInsightsController = {
       req.generation = {
         section,
         promptVersion,
+        purpose,
         briefing,
         systemInstruction,
         responseSchema,
@@ -455,11 +469,18 @@ const periodInsightsController = {
    * half of that process costs a retry rather than another provider call.
    */
   async draft(req, res) {
-    const { section, promptVersion } = req.generation;
+    const { section, promptVersion, purpose = "insight" } = req.generation;
     const mode = req.body?.mode ?? "ensure";
 
     try {
-      const cacheKey = `draft:${req.period.kind}:${req.period.id}:${section}:${promptVersion}`;
+      const cacheKey = [
+        "draft",
+        req.period.kind,
+        req.period.id,
+        section,
+        promptVersion,
+        ...(purpose === "insight" ? [] : [purpose]),
+      ].join(":");
 
       const cached = await AIInsightCache.findOne({
         businessId: req.businessId,
@@ -504,6 +525,7 @@ const periodInsightsController = {
         req.period.id,
         section,
         promptVersion,
+        ...(purpose === "insight" ? [] : [purpose]),
         mode,
       ].join("|");
 
@@ -606,6 +628,7 @@ const periodInsightsController = {
           businessId: req.businessId,
           period: `${req.period.kind}:${req.period.id}`,
           section,
+          purpose,
           mode,
           provider: actualProviderId,
           model: result.model,
@@ -671,9 +694,18 @@ const periodInsightsController = {
       }
 
       const mode = req.body?.mode ?? "ensure";
+      const resultType = req.body?.resultType ?? "insight";
 
       if (!["ensure", "regenerate", "more"].includes(mode)) {
         return aiFail(res, 400, "INVALID_MODE");
+      }
+
+      if (!["insight", "empty_state_guidance"].includes(resultType)) {
+        return aiFail(res, 400, "INVALID_RESULT_TYPE");
+      }
+
+      if (mode === "more" && resultType !== "insight") {
+        return aiFail(res, 400, "MORE_NOT_SUPPORTED");
       }
 
       if (mode === "more" && !supportsMore(section)) {
@@ -688,10 +720,23 @@ const periodInsightsController = {
        */
       const empty = req.body?.empty === true;
 
+      if (empty && resultType !== "insight") {
+        return aiFail(res, 400, "INVALID_EMPTY_RESULT_TYPE");
+      }
+
       const items = Array.isArray(req.body?.items) ? req.body.items : null;
 
       if (!empty && !items) {
         return aiFail(res, 400, "ITEMS_REQUIRED");
+      }
+
+      if (
+        resultType === "empty_state_guidance" &&
+        (!req.body?.extra ||
+          typeof req.body.extra.guidance !== "string" ||
+          !req.body.extra.guidance.trim())
+      ) {
+        return aiFail(res, 400, "GUIDANCE_REQUIRED");
       }
 
       const extra =
@@ -718,6 +763,10 @@ const periodInsightsController = {
       if (mode === "more") {
         if (!existing) {
           return aiFail(res, 404, "NOTHING_TO_EXTEND");
+        }
+
+        if (existing.resultType === "empty_state_guidance") {
+          return aiFail(res, 400, "MORE_NOT_SUPPORTED");
         }
 
         if (existing.noMore) {
@@ -748,6 +797,8 @@ const periodInsightsController = {
       }
 
       const written = {
+        resultType,
+
         items: empty ? [] : items,
 
         extra: empty
@@ -784,6 +835,7 @@ const periodInsightsController = {
           period: `${req.period.kind}:${req.period.id}`,
           section,
           mode,
+          resultType,
           empty,
           items: stored.items.length,
           revision: stored.revision,

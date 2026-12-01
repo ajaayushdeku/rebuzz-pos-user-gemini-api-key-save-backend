@@ -90,6 +90,7 @@ const aiInsightsStore = {
       items,
       extra,
       basis,
+      resultType = "insight",
       model,
       provider,
       settingsModel,
@@ -103,6 +104,7 @@ const aiInsightsStore = {
           adminId,
           periodStart,
           periodEnd,
+          resultType,
           items,
           extra,
           basis,
@@ -129,12 +131,22 @@ const aiInsightsStore = {
    */
   async replace(
     key,
-    { items, extra, basis, model, provider, settingsModel, generatedAt },
+    {
+      items,
+      extra,
+      basis,
+      resultType = "insight",
+      model,
+      provider,
+      settingsModel,
+      generatedAt,
+    },
   ) {
     return AIInsights.findOneAndUpdate(
       keyOf(key),
       {
         $set: {
+          resultType,
           items,
           extra,
           basis,
@@ -299,6 +311,8 @@ const aiInsightsStore = {
           settingsModel: "$latest.settingsModel",
           revision: "$latest.revision",
           batches: "$latest.batches",
+          resultType: "$latest.resultType",
+          extra: "$latest.extra",
           itemCount: { $size: { $ifNull: ["$latest.items", []] } },
         },
       },

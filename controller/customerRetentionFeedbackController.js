@@ -401,6 +401,16 @@ const customerRetentionFeedbackController = {
 
       let sanitizedStyle;
 
+      const normalizedEditedMessage =
+        typeof editedMessage === "string" ? editedMessage.trim() : "";
+
+      const finalEditedMessage =
+        decision === "approved" &&
+        normalizedEditedMessage &&
+        normalizedEditedMessage !== message.trim()
+          ? normalizedEditedMessage
+          : null;
+
       try {
         sanitizedStyle = sanitizeStyle(style);
       } catch {
@@ -421,11 +431,7 @@ const customerRetentionFeedbackController = {
             styleTitle: styleTitle.trim(),
             optionIndex,
             message: message.trim(),
-            editedMessage:
-              decision === "approved" &&
-              editedMessage?.trim() !== message.trim()
-                ? editedMessage.trim()
-                : null,
+            editedMessage: finalEditedMessage,
             decision,
             rejectionReason:
               decision === "disapproved"
