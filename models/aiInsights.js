@@ -143,6 +143,7 @@ const aiInsightsSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+
     /**
      * The period's own bounds, copied from the registry at write time.
      *
@@ -165,6 +166,7 @@ const aiInsightsSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+
     /** The prompt that produced this. Part of the identity; see above. */
     promptVersion: {
       type: String,
@@ -199,6 +201,18 @@ const aiInsightsSchema = new mongoose.Schema(
       type: [mongoose.Schema.Types.Mixed],
       default: [],
     },
+
+    /**
+     * Individual generated batches.
+     *
+     * Used by Top Items to preserve the original three-card batch boundaries.
+     * `items` remains the flat, backwards-compatible collection of all cards.
+     */
+    itemBatches: {
+      type: [[mongoose.Schema.Types.Mixed]],
+      default: [],
+    },
+
     /**
      * Anything else the section's schema returned — `windows`, `reason`.
      *
@@ -228,11 +242,13 @@ const aiInsightsSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+
     /** Which provider answered, so a stored insight can say where it came from. */
     provider: {
       type: String,
       default: null,
     },
+
     /**
      * The provider and model configured when this was written.
      *
@@ -250,11 +266,13 @@ const aiInsightsSchema = new mongoose.Schema(
       type: Date,
       required: true,
     },
+
     /** Bumped by each regeneration, so "how often is this being redone" is visible. */
     revision: {
       type: Number,
       default: 1,
     },
+
     lastRegeneratedAt: {
       type: Date,
       default: null,
@@ -265,6 +283,7 @@ const aiInsightsSchema = new mongoose.Schema(
       type: Number,
       default: 1,
     },
+
     /** The model had nothing further to add; asking again would pay for silence. */
     noMore: {
       type: Boolean,
@@ -366,12 +385,39 @@ aiInsightsSchema.methods.formatted = function () {
     };
   });
 
+  // Reuse the formatted items so batch cards also include their saved statuses.
+  const formattedItemsById = new Map(
+    items
+      .filter(
+        (item) =>
+          item && typeof item === "object" && !Array.isArray(item) && item.id,
+      )
+      .map((item) => [String(item.id), item]),
+  );
+
+  const itemBatches = (this.itemBatches ?? []).map((batch) =>
+    batch.map((item) => {
+      if (
+        !item ||
+        typeof item !== "object" ||
+        Array.isArray(item) ||
+        !item.id
+      ) {
+        return item;
+      }
+
+      return formattedItemsById.get(String(item.id)) ?? item;
+    }),
+  );
+
   return {
     period: { kind: this.periodKind, id: this.periodId },
     section: this.section,
     promptVersion: this.promptVersion,
     resultType: this.resultType ?? "insight",
     items,
+    ...(this.section === "top-items" ? { itemBatches } : {}),
+    extra: this.extra ?? null,
     ...(this.extra ?? {}),
     basis: this.basis ?? null,
     model: this.model,
@@ -385,4 +431,5 @@ aiInsightsSchema.methods.formatted = function () {
 };
 
 const AIInsights = mongoose.model("AIInsights", aiInsightsSchema);
+
 module.exports = AIInsights;

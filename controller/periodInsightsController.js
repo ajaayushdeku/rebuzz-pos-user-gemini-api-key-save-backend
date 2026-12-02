@@ -343,6 +343,19 @@ const periodInsightsController = {
       const mode = req.body?.mode ?? "ensure";
       const purpose = req.body?.purpose ?? "insight";
 
+      const batch =
+        section === "top-items" && mode === "more"
+          ? Number(req.body?.batch)
+          : null;
+
+      if (
+        section === "top-items" &&
+        mode === "more" &&
+        (!Number.isInteger(batch) || batch < 1 || batch >= MAX_BATCHES)
+      ) {
+        return aiFail(res, 400, "INVALID_BATCH");
+      }
+
       if (!["ensure", "regenerate", "more"].includes(mode)) {
         return aiFail(res, 400, "INVALID_MODE");
       }
@@ -369,6 +382,12 @@ const periodInsightsController = {
 
         if (!existing) {
           return aiFail(res, 404, "NOTHING_TO_EXTEND");
+        }
+
+        // Top Items batches must be requested sequentially.
+        // The initial batch is 0, and the first additional batch is 1.
+        if (section === "top-items" && batch !== existing.batches) {
+          return aiFail(res, 409, "INVALID_BATCH_SEQUENCE");
         }
 
         if (existing.resultType === "empty_state_guidance") {
@@ -448,7 +467,7 @@ const periodInsightsController = {
 
         // Complete settings are needed by generateWithFallback.
         settings,
-
+        batch,
         // Cards already on screen, so a further batch does not repeat them.
         exclude: Array.isArray(req.body?.exclude) ? req.body.exclude : [],
       };
@@ -480,6 +499,9 @@ const periodInsightsController = {
         section,
         promptVersion,
         ...(purpose === "insight" ? [] : [purpose]),
+        ...(section === "top-items"
+          ? [`batch-${mode === "more" ? req.generation.batch : 0}`]
+          : []),
       ].join(":");
 
       const cached = await AIInsightCache.findOne({
@@ -507,7 +529,10 @@ const periodInsightsController = {
         cached?.settingsModel === currentSettingsModel;
 
       // Regenerate always means ask again.
-      if (cached && cacheMatchesCurrentSettings && mode === "ensure") {
+      const canReuseCachedDraft =
+        mode === "ensure" || (section === "top-items" && mode === "more");
+
+      if (cached && cacheMatchesCurrentSettings && canReuseCachedDraft) {
         return aiSuccess(res, {
           answer: cached.insights,
           model: cached.model,
@@ -527,6 +552,9 @@ const periodInsightsController = {
         promptVersion,
         ...(purpose === "insight" ? [] : [purpose]),
         mode,
+        ...(section === "top-items" && mode === "more"
+          ? [`batch-${req.generation.batch}`]
+          : []),
       ].join("|");
 
       const { shared, result } = await runOnce(lockKey, async () => {
@@ -696,6 +724,19 @@ const periodInsightsController = {
       const mode = req.body?.mode ?? "ensure";
       const resultType = req.body?.resultType ?? "insight";
 
+      const batch =
+        section === "top-items" && mode === "more"
+          ? Number(req.body?.batch)
+          : null;
+
+      if (
+        section === "top-items" &&
+        mode === "more" &&
+        (!Number.isInteger(batch) || batch < 1 || batch >= MAX_BATCHES)
+      ) {
+        return aiFail(res, 400, "INVALID_BATCH");
+      }
+
       if (!["ensure", "regenerate", "more"].includes(mode)) {
         return aiFail(res, 400, "INVALID_MODE");
       }
@@ -730,13 +771,21 @@ const periodInsightsController = {
         return aiFail(res, 400, "ITEMS_REQUIRED");
       }
 
-      if (
-        resultType === "empty_state_guidance" &&
-        (!req.body?.extra ||
-          typeof req.body.extra.guidance !== "string" ||
-          !req.body.extra.guidance.trim())
-      ) {
-        return aiFail(res, 400, "GUIDANCE_REQUIRED");
+      if (resultType === "empty_state_guidance") {
+        const explanation = req.body?.extra?.explanation;
+        const recommendations = req.body?.extra?.recommendations;
+
+        if (
+          typeof explanation !== "string" ||
+          !explanation.trim() ||
+          !Array.isArray(recommendations) ||
+          recommendations.length !== 3 ||
+          recommendations.some(
+            (item) => typeof item !== "string" || !item.trim(),
+          )
+        ) {
+          return aiFail(res, 400, "INVALID_GUIDANCE");
+        }
       }
 
       const extra =
@@ -765,6 +814,10 @@ const periodInsightsController = {
           return aiFail(res, 404, "NOTHING_TO_EXTEND");
         }
 
+        if (section === "top-items" && batch !== existing.batches) {
+          return aiFail(res, 409, "INVALID_BATCH_SEQUENCE");
+        }
+
         if (existing.resultType === "empty_state_guidance") {
           return aiFail(res, 400, "MORE_NOT_SUPPORTED");
         }
@@ -789,17 +842,28 @@ const periodInsightsController = {
           model: req.body?.model ?? existing.model,
           generatedAt: new Date(),
 
-          // Nothing new means the model has run out.
-          noMore: fresh.length === 0,
+          // The caller can indicate that the system has exhausted its ranked
+          // products, even when the final batch contains one or two products.
+          noMore: req.body?.noMore === true || fresh.length === 0,
+          trackBatch: section === "top-items",
         });
-
         return aiSuccess(res, appended.formatted());
       }
+
+      const storedItems = empty ? [] : items;
 
       const written = {
         resultType,
 
-        items: empty ? [] : items,
+        items: storedItems,
+
+        // Top Items keeps its batch boundaries separately.
+        // Other sections continue using the existing flat items array.
+        ...(section === "top-items"
+          ? {
+              itemBatches: storedItems.length > 0 ? [storedItems] : [],
+            }
+          : {}),
 
         extra: empty
           ? {
@@ -815,6 +879,7 @@ const periodInsightsController = {
         settingsModel: empty ? null : (req.body?.settingsModel ?? null),
 
         generatedAt: new Date(),
+        noMore: section === "top-items" && req.body?.noMore === true,
       };
 
       const stored =

@@ -24,6 +24,7 @@ const SECTIONS = {
   "slow-items": { scope: "period" },
   "menu-suggestions": { scope: "period", supportsMore: true },
   "sales-recommendations": { scope: "period", supportsMore: true },
+  "top-items": { scope: "period", supportsMore: true },
   retention: { scope: "period" },
   "hour-playbook": { scope: "period" },
   staffing: { scope: "period" },

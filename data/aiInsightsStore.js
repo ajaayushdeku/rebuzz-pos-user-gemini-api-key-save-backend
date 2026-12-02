@@ -38,11 +38,6 @@ const hasSuggestion = (document, suggestionId) =>
 const aiInsightsStore = {
   /**
    * Every section stored for one business and period.
-   *
-   * The page's whole read, in one query, served by the prefix of the unique
-   * index. Sections the business has never generated are simply absent — the
-   * caller compares against the sections it knows about rather than this
-   * promising a row per section.
    */
   async readPeriod(businessId, period) {
     return AIInsights.find({
@@ -59,11 +54,6 @@ const aiInsightsStore = {
 
   /**
    * Delete every saved prompt version for one section of one period.
-   *
-   * Deleting all versions prevents an older answer from reappearing when
-   * readPeriod() selects the newest remaining document for that section.
-   *
-   * Other sections and periods are not affected.
    */
   async deleteSection({ businessId, period, section }) {
     return AIInsights.deleteMany({
@@ -77,9 +67,8 @@ const aiInsightsStore = {
   /**
    * Keep a freshly generated answer.
    *
-   * `upsert` rather than `create` so a retry after a timeout cannot fail on the
-   * unique index, and `$setOnInsert` for `generatedAt` and `revision` so a
-   * second attempt does not relabel the first answer as newer than it is.
+   * `itemBatches` is optional and is currently used only by Top Items.
+   * The normal flat `items` array remains the source of truth for compatibility.
    */
   async store(
     key,
@@ -88,6 +77,7 @@ const aiInsightsStore = {
       periodEnd,
       adminId,
       items,
+      itemBatches,
       extra,
       basis,
       resultType = "insight",
@@ -111,6 +101,9 @@ const aiInsightsStore = {
           model,
           provider,
           settingsModel,
+
+          // Only Top Items supplies this field.
+          ...(Array.isArray(itemBatches) ? { itemBatches } : {}),
         },
         $setOnInsert: {
           generatedAt,
@@ -119,7 +112,11 @@ const aiInsightsStore = {
           noMore: false,
         },
       },
-      { new: true, upsert: true, setDefaultsOnInsert: true },
+      {
+        new: true,
+        upsert: true,
+        setDefaultsOnInsert: true,
+      },
     );
   },
 
@@ -133,6 +130,7 @@ const aiInsightsStore = {
     key,
     {
       items,
+      itemBatches,
       extra,
       basis,
       resultType = "insight",
@@ -156,64 +154,109 @@ const aiInsightsStore = {
           lastRegeneratedAt: generatedAt,
           batches: 1,
           noMore: false,
+
+          // Reset Top Items batch history on regeneration.
+          ...(Array.isArray(itemBatches) ? { itemBatches } : {}),
+
           // itemStatuses: [],
         },
-        $inc: { revision: 1 },
+        $inc: {
+          revision: 1,
+        },
       },
-      { new: true },
+      {
+        new: true,
+      },
     );
   },
 
   /**
    * Add a further batch of cards — what Generate more does.
    *
-   * One atomic update: `$push` with `$each`, `$inc` on the batch count. Read,
-   * merge and write would lose a batch when two tabs ask at once, and a
-   * transaction is not available on a standalone mongod — this needs neither.
+   * All sections continue appending to the flat `items` array.
+   * Top Items additionally stores each generated batch as a nested array.
    *
-   * `noMore` is set by the caller when the model returned nothing new, so the
-   * button can stop offering a batch that would cost a call and add nothing.
+   * `trackBatch` should be true only for Top Items.
    */
-  async appendItems(key, { items, model, generatedAt, noMore = false }) {
-    return AIInsights.findOneAndUpdate(
-      keyOf(key),
-      {
-        $push: { items: { $each: items } },
-        $inc: { batches: 1 },
-        $set: { noMore, model, lastRegeneratedAt: generatedAt },
+  async appendItems(
+    key,
+    { items, model, generatedAt, noMore = false, trackBatch = false },
+  ) {
+    const push = {
+      // Maintain the existing flat items array.
+      items: {
+        $each: items,
       },
-      { new: true },
-    );
+    };
+
+    // Store the complete Top Items batch as one nested array.
+    if (trackBatch && items.length > 0) {
+      push.itemBatches = items;
+    }
+
+    const update = {
+      $push: push,
+      $set: {
+        noMore,
+        model,
+        lastRegeneratedAt: generatedAt,
+      },
+    };
+
+    // An empty exhaustion request must not count as another generated batch.
+    if (!trackBatch || items.length > 0) {
+      update.$inc = {
+        batches: 1,
+      };
+    }
+
+    return AIInsights.findOneAndUpdate(keyOf(key), update, {
+      new: true,
+    });
   },
 
   /**
    * Which periods this business already has insights for, newest first.
-   *
-   * For the period picker, so it can mark the ones that are ready. Grouped in
-   * the database rather than by loading every document: a business with two
-   * years of monthly insights across eight sections has a couple of hundred,
-   * and the picker only needs the dozen distinct periods.
    */
   async listPeriods(businessId, periodKind, limit = 24) {
     return AIInsights.aggregate([
-      { $match: { businessId, periodKind } },
+      {
+        $match: {
+          businessId,
+          periodKind,
+        },
+      },
       {
         $group: {
           _id: "$periodId",
-          periodStart: { $first: "$periodStart" },
-          sections: { $addToSet: "$section" },
-          lastGeneratedAt: { $max: "$generatedAt" },
+          periodStart: {
+            $first: "$periodStart",
+          },
+          sections: {
+            $addToSet: "$section",
+          },
+          lastGeneratedAt: {
+            $max: "$generatedAt",
+          },
         },
       },
-      { $sort: { periodStart: -1 } },
-      { $limit: limit },
+      {
+        $sort: {
+          periodStart: -1,
+        },
+      },
+      {
+        $limit: limit,
+      },
       {
         $project: {
           _id: 0,
           id: "$_id",
           periodStart: 1,
           sections: 1,
-          sectionCount: { $size: "$sections" },
+          sectionCount: {
+            $size: "$sections",
+          },
           lastGeneratedAt: 1,
         },
       },
@@ -222,17 +265,14 @@ const aiInsightsStore = {
 
   /**
    * List saved insights for the management page.
-   *
-   * One row represents one period + section, even if multiple prompt versions
-   * exist. The newest document supplies the displayed metadata.
-   *
-   * Pagination, filtering and searching happen in MongoDB.
    */
   async listSavedInsights(
     businessId,
     { periodKind, section, search, page = 1, limit = 10 } = {},
   ) {
-    const match = { businessId };
+    const match = {
+      businessId,
+    };
 
     if (periodKind) {
       match.periodKind = periodKind;
@@ -246,38 +286,43 @@ const aiInsightsStore = {
       const escapedSearch = search
         .trim()
         .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
       const searchRegex = new RegExp(escapedSearch, "i");
 
-      match.$or = [{ periodId: searchRegex }, { section: searchRegex }];
+      match.$or = [
+        {
+          periodId: searchRegex,
+        },
+        {
+          section: searchRegex,
+        },
+      ];
     }
 
     const skip = (page - 1) * limit;
 
     const result = await AIInsights.aggregate([
-      { $match: match },
-
-      // Use the regeneration date when available, otherwise the original
-      // generation date.
+      {
+        $match: match,
+      },
       {
         $addFields: {
           lastUpdatedAt: {
             $max: [
               "$generatedAt",
-              { $ifNull: ["$lastRegeneratedAt", "$generatedAt"] },
+              {
+                $ifNull: ["$lastRegeneratedAt", "$generatedAt"],
+              },
             ],
           },
         },
       },
-
-      // Ensure the newest prompt version/document is first in each group.
       {
         $sort: {
           lastUpdatedAt: -1,
           _id: -1,
         },
       },
-
-      // One row per period + section, regardless of prompt version.
       {
         $group: {
           _id: {
@@ -285,13 +330,20 @@ const aiInsightsStore = {
             periodId: "$periodId",
             section: "$section",
           },
-          latest: { $first: "$$ROOT" },
-          lastUpdatedAt: { $max: "$lastUpdatedAt" },
-          versionCount: { $sum: 1 },
-          promptVersions: { $addToSet: "$promptVersion" },
+          latest: {
+            $first: "$$ROOT",
+          },
+          lastUpdatedAt: {
+            $max: "$lastUpdatedAt",
+          },
+          versionCount: {
+            $sum: 1,
+          },
+          promptVersions: {
+            $addToSet: "$promptVersion",
+          },
         },
       },
-
       {
         $project: {
           _id: 0,
@@ -313,17 +365,34 @@ const aiInsightsStore = {
           batches: "$latest.batches",
           resultType: "$latest.resultType",
           extra: "$latest.extra",
-          itemCount: { $size: { $ifNull: ["$latest.items", []] } },
+          itemCount: {
+            $size: {
+              $ifNull: ["$latest.items", []],
+            },
+          },
         },
       },
-
-      { $sort: { lastUpdatedAt: -1, periodStart: -1 } },
-
-      // Return the page and total count from the same aggregation.
+      {
+        $sort: {
+          lastUpdatedAt: -1,
+          periodStart: -1,
+        },
+      },
       {
         $facet: {
-          items: [{ $skip: skip }, { $limit: limit }],
-          metadata: [{ $count: "total" }],
+          items: [
+            {
+              $skip: skip,
+            },
+            {
+              $limit: limit,
+            },
+          ],
+          metadata: [
+            {
+              $count: "total",
+            },
+          ],
         },
       },
     ]);
@@ -342,13 +411,6 @@ const aiInsightsStore = {
 
   /**
    * Mark a suggestion as added to the POS catalogue.
-   *
-   * Exactly one association is accepted:
-   * - productId -> addedProductId
-   * - addonId   -> addedAddonId
-   *
-   * Conditional atomic updates prevent an existing association from being
-   * reassigned, including when two requests arrive at the same time.
    */
   async markItemAdded(key, { suggestionId, productId, addonId }) {
     const identity = keyOf(key);
@@ -368,19 +430,21 @@ const aiInsightsStore = {
     const itemFilter = {
       ...identity,
       items: {
-        $elemMatch: { id: suggestionId },
+        $elemMatch: {
+          id: suggestionId,
+        },
       },
     };
 
-    // Case 1: A status exists, but is not yet "added".
-    // This also allows dismissed -> added.
     let document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
         itemStatuses: {
           $elemMatch: {
             suggestionId,
-            status: { $ne: "added" },
+            status: {
+              $ne: "added",
+            },
           },
         },
       },
@@ -401,7 +465,9 @@ const aiInsightsStore = {
         arrayFilters: [
           {
             "entry.suggestionId": suggestionId,
-            "entry.status": { $ne: "added" },
+            "entry.status": {
+              $ne: "added",
+            },
           },
         ],
       },
@@ -415,13 +481,14 @@ const aiInsightsStore = {
       };
     }
 
-    // Case 2: No status exists yet. Insert one atomically.
     document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
         itemStatuses: {
           $not: {
-            $elemMatch: { suggestionId },
+            $elemMatch: {
+              suggestionId,
+            },
           },
         },
       },
@@ -450,7 +517,6 @@ const aiInsightsStore = {
       };
     }
 
-    // Case 3: Another request may have won the race.
     document = await AIInsights.findOne(identity);
 
     if (!hasSuggestion(document, suggestionId)) {
@@ -482,9 +548,6 @@ const aiInsightsStore = {
 
   /**
    * Dismiss a suggestion without removing its generated content.
-   *
-   * An added suggestion can never be dismissed.
-   * Repeated dismiss requests are safe.
    */
   async dismissItem(key, { suggestionId }) {
     const identity = keyOf(key);
@@ -492,20 +555,23 @@ const aiInsightsStore = {
     const itemFilter = {
       ...identity,
       items: {
-        $elemMatch: { id: suggestionId },
+        $elemMatch: {
+          id: suggestionId,
+        },
       },
     };
 
     const now = new Date();
 
-    // Case 1: Update an existing non-added status.
     let document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
         itemStatuses: {
           $elemMatch: {
             suggestionId,
-            status: { $ne: "added" },
+            status: {
+              $ne: "added",
+            },
           },
         },
       },
@@ -524,7 +590,9 @@ const aiInsightsStore = {
         arrayFilters: [
           {
             "entry.suggestionId": suggestionId,
-            "entry.status": { $ne: "added" },
+            "entry.status": {
+              $ne: "added",
+            },
           },
         ],
       },
@@ -532,13 +600,14 @@ const aiInsightsStore = {
 
     if (document) return document;
 
-    // Case 2: No status exists. Insert a dismissed status atomically.
     document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
         itemStatuses: {
           $not: {
-            $elemMatch: { suggestionId },
+            $elemMatch: {
+              suggestionId,
+            },
           },
         },
       },
@@ -562,8 +631,6 @@ const aiInsightsStore = {
 
     if (document) return document;
 
-    // Case 3: Another request may have won the race.
-    // Return the current document without overwriting its status.
     document = await AIInsights.findOne(identity);
 
     if (!hasSuggestion(document, suggestionId)) {
@@ -575,16 +642,6 @@ const aiInsightsStore = {
 
   /**
    * Record a successfully applied Pricing Opportunities action.
-   *
-   * Supports:
-   * - price-updated
-   * - discount-removed
-   *
-   * A dismissed suggestion can still be applied.
-   * An already-applied suggestion cannot be applied again or overwritten.
-   *
-   * Conditional atomic updates prevent concurrent requests from creating
-   * duplicate status entries or overwriting an existing applied action.
    */
   async applyPricingAction(
     key,
@@ -603,7 +660,9 @@ const aiInsightsStore = {
     const itemFilter = {
       ...identity,
       items: {
-        $elemMatch: { id: suggestionId },
+        $elemMatch: {
+          id: suggestionId,
+        },
       },
     };
 
@@ -618,8 +677,6 @@ const aiInsightsStore = {
       dismissedAt: null,
     };
 
-    // Case 1: A dismissed status already exists.
-    // Allow dismissed -> applied, but never overwrite an applied action.
     let document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
@@ -662,14 +719,14 @@ const aiInsightsStore = {
       };
     }
 
-    // Case 2: No status exists yet.
-    // Insert the applied status atomically.
     document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
         itemStatuses: {
           $not: {
-            $elemMatch: { suggestionId },
+            $elemMatch: {
+              suggestionId,
+            },
           },
         },
       },
@@ -695,8 +752,6 @@ const aiInsightsStore = {
       };
     }
 
-    // Case 3: Another request may have won the race.
-    // Read the existing status instead of overwriting it.
     document = await AIInsights.findOne(identity);
 
     if (!hasSuggestion(document, suggestionId)) {
@@ -733,16 +788,6 @@ const aiInsightsStore = {
 
   /**
    * Record a successfully completed Slow-Moving Items action.
-   *
-   * Supports:
-   * - discount-applied
-   * - freebie-created
-   *
-   * A dismissed suggestion can still be completed.
-   * An already-completed suggestion cannot be overwritten by another action.
-   *
-   * Conditional atomic updates prevent duplicate status entries and protect
-   * against concurrent requests.
    */
   async completeSlowItemAction(
     key,
@@ -761,11 +806,12 @@ const aiInsightsStore = {
     const itemFilter = {
       ...identity,
       items: {
-        $elemMatch: { id: suggestionId },
+        $elemMatch: {
+          id: suggestionId,
+        },
       },
     };
 
-    // Only retain the identifier relevant to the selected action.
     const actionDetails = {
       actionType,
       productId,
@@ -786,8 +832,6 @@ const aiInsightsStore = {
       })),
     });
 
-    // Case 1: A dismissed status already exists.
-    // Allow dismissed -> applied.
     let document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
@@ -832,14 +876,14 @@ const aiInsightsStore = {
       };
     }
 
-    // Case 2: No status exists yet.
-    // Insert the completed status atomically.
     document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
         itemStatuses: {
           $not: {
-            $elemMatch: { suggestionId },
+            $elemMatch: {
+              suggestionId,
+            },
           },
         },
       },
@@ -870,8 +914,6 @@ const aiInsightsStore = {
       };
     }
 
-    // Case 3: Another request may have won the race,
-    // or this suggestion already has a different status.
     document = await AIInsights.findOne(identity);
 
     if (!hasSuggestion(document, suggestionId)) {
@@ -912,9 +954,6 @@ const aiInsightsStore = {
 
   /**
    * Dismiss a Pricing Opportunities suggestion.
-   *
-   * An applied suggestion can never be dismissed.
-   * Repeated dismiss requests are safe.
    */
   async dismissPricingItem(key, { suggestionId }) {
     const identity = keyOf(key);
@@ -922,14 +961,14 @@ const aiInsightsStore = {
     const itemFilter = {
       ...identity,
       items: {
-        $elemMatch: { id: suggestionId },
+        $elemMatch: {
+          id: suggestionId,
+        },
       },
     };
 
     const now = new Date();
 
-    // Case 1: A dismissed status already exists.
-    // Refresh its timestamp without changing any applied action.
     let document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
@@ -958,14 +997,14 @@ const aiInsightsStore = {
 
     if (document) return document;
 
-    // Case 2: No status exists yet.
-    // Insert a dismissed status atomically.
     document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
         itemStatuses: {
           $not: {
-            $elemMatch: { suggestionId },
+            $elemMatch: {
+              suggestionId,
+            },
           },
         },
       },
@@ -986,8 +1025,6 @@ const aiInsightsStore = {
 
     if (document) return document;
 
-    // Case 3: Another request may have won the race.
-    // Return the current document without overwriting its status.
     document = await AIInsights.findOne(identity);
 
     if (!hasSuggestion(document, suggestionId)) {
@@ -998,4 +1035,6 @@ const aiInsightsStore = {
   },
 };
 
-module.exports = { aiInsightsStore };
+module.exports = {
+  aiInsightsStore,
+};
