@@ -139,4 +139,12 @@ router.patch(
   controller.dismissPricingItem,
 );
 
+router.patch(
+  "/:kind/:id/:section/:promptVersion/items/:suggestionId/review",
+  requireBusiness,
+  requireAdmin,
+  controller.resolvePeriod,
+  controller.reviewSalesRecommendation,
+);
+
 module.exports = router;

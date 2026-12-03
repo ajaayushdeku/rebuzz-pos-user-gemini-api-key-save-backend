@@ -1275,6 +1275,65 @@ const periodInsightsController = {
   },
 
   /**
+   * Record an owner's review decision for a Sales Recommendation.
+   */
+  async reviewSalesRecommendation(req, res) {
+    try {
+      const { section, promptVersion, suggestionId } = req.params;
+      const { decision } = req.body ?? {};
+
+      if (section !== "sales-recommendations" || !isPeriodSection(section)) {
+        return aiFail(res, 400, "INVALID_SECTION");
+      }
+
+      if (!isPromptVersion(promptVersion)) {
+        return aiFail(res, 400, "INVALID_PROMPT_VERSION");
+      }
+
+      if (
+        typeof suggestionId !== "string" ||
+        !suggestionId.trim() ||
+        suggestionId.length > 200
+      ) {
+        return aiFail(res, 400, "INVALID_SUGGESTION_ID");
+      }
+
+      if (!["approved", "disapproved"].includes(decision)) {
+        return aiFail(res, 400, "INVALID_REVIEW_DECISION");
+      }
+
+      const result = await aiInsightsStore.reviewSalesRecommendation(
+        {
+          businessId: req.businessId,
+          period: req.period,
+          section,
+          promptVersion,
+        },
+        {
+          suggestionId,
+          decision,
+        },
+      );
+
+      if (!result.document) {
+        return aiFail(res, 404, "SUGGESTION_NOT_FOUND");
+      }
+
+      if (result.invalidTransition) {
+        return aiFail(res, 409, "INVALID_REVIEW_TRANSITION", {
+          data: result.document.formatted(),
+        });
+      }
+
+      return aiSuccess(res, {
+        data: result.document.formatted(),
+      });
+    } catch (err) {
+      return internalError(res, err);
+    }
+  },
+
+  /**
    * The provider call itself.
    *
    * The fallback helper handles:
@@ -1298,12 +1357,14 @@ const periodInsightsController = {
       exclude,
     } = req.generation;
 
-    const instruction = exclude.length
-      ? `${systemInstruction}\n\nAlready shown, do not repeat:\n${exclude
-          .slice(0, 50)
-          .map((line) => `- ${String(line).slice(0, 200)}`)
-          .join("\n")}`
-      : systemInstruction;
+    // const instruction = exclude.length
+    //   ? `${systemInstruction}\n\nAlready shown, do not repeat:\n${exclude
+    //       .slice(0, 50)
+    //       .map((line) => `- ${String(line).slice(0, 200)}`)
+    //       .join("\n")}`
+    //   : systemInstruction;
+
+    const instruction = systemInstruction;
 
     /**
      * generateWithFallback returns the actual successful provider and its

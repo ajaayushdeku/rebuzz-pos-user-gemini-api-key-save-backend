@@ -35,7 +35,7 @@ const itemStatusSchema = new mongoose.Schema(
 
     status: {
       type: String,
-      enum: ["added", "dismissed", "applied"],
+      enum: ["added", "dismissed", "applied", "approved", "disapproved"],
       required: true,
     },
 
@@ -106,6 +106,11 @@ const itemStatusSchema = new mongoose.Schema(
     },
 
     dismissedAt: {
+      type: Date,
+      default: null,
+    },
+
+    reviewedAt: {
       type: Date,
       default: null,
     },
@@ -340,9 +345,21 @@ aiInsightsSchema.methods.formatted = function () {
 
     const status = item.id ? statusesById.get(String(item.id)) : null;
 
-    return {
-      ...item,
+    // Only approved Sales Recommendations may expose their proposed solution.
+    // Other sections retain their existing formatting behavior.
+    const isSalesRecommendation = this.section === "sales-recommendations";
 
+    const { solution, ...itemWithoutSolution } = item;
+
+    const formattedItem =
+      isSalesRecommendation && status?.status !== "approved"
+        ? itemWithoutSolution
+        : item;
+
+    return {
+      ...formattedItem,
+
+      // Persisted owner decision takes precedence over any stored item value.
       status: status?.status ?? "suggested",
 
       // Menu Suggestions
@@ -381,6 +398,10 @@ aiInsightsSchema.methods.formatted = function () {
 
       ...(status?.dismissedAt
         ? { dismissedAt: status.dismissedAt.toISOString() }
+        : {}),
+
+      ...(status?.reviewedAt
+        ? { reviewedAt: status.reviewedAt.toISOString() }
         : {}),
     };
   });

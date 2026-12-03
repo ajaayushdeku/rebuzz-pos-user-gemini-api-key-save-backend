@@ -1033,6 +1033,110 @@ const aiInsightsStore = {
 
     return document;
   },
+
+  /**
+   * Record an owner's review decision for a Sales Recommendation.
+   *
+   * Approval reveals the proposed solution in the frontend.
+   * Disapproval records the decision without deleting the recommendation.
+   *
+   * Only existing review decisions can be changed.
+   */
+  async reviewSalesRecommendation(key, { suggestionId, decision }) {
+    const identity = keyOf(key);
+    const now = new Date();
+
+    const status = decision === "approved" ? "approved" : "disapproved";
+    const reviewStatuses = ["approved", "disapproved"];
+
+    const itemFilter = {
+      ...identity,
+      items: {
+        $elemMatch: {
+          id: suggestionId,
+        },
+      },
+    };
+
+    // Update an existing review decision.
+    let document = await AIInsights.findOneAndUpdate(
+      {
+        ...itemFilter,
+        itemStatuses: {
+          $elemMatch: {
+            suggestionId,
+            status: { $in: reviewStatuses },
+          },
+        },
+      },
+      {
+        $set: {
+          "itemStatuses.$[entry].status": status,
+          "itemStatuses.$[entry].reviewedAt": now,
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+        arrayFilters: [
+          {
+            "entry.suggestionId": suggestionId,
+            "entry.status": { $in: reviewStatuses },
+          },
+        ],
+      },
+    );
+
+    if (document) return { document, invalidTransition: false };
+
+    // Create the first review decision if no status exists.
+    document = await AIInsights.findOneAndUpdate(
+      {
+        ...itemFilter,
+        itemStatuses: {
+          $not: {
+            $elemMatch: {
+              suggestionId,
+            },
+          },
+        },
+      },
+      {
+        $push: {
+          itemStatuses: {
+            suggestionId,
+            status,
+            reviewedAt: now,
+          },
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+      },
+    );
+
+    if (document) return { document, invalidTransition: false };
+
+    // Distinguish missing recommendations from invalid status transitions.
+    document = await AIInsights.findOne(identity);
+
+    if (!hasSuggestion(document, suggestionId)) {
+      return {
+        document: null,
+        invalidTransition: false,
+      };
+    }
+
+    const existingStatus = findItemStatus(document, suggestionId);
+
+    return {
+      document,
+      invalidTransition: Boolean(
+        existingStatus && !reviewStatuses.includes(existingStatus.status),
+      ),
+    };
+  },
 };
 
 module.exports = {
