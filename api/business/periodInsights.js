@@ -147,4 +147,12 @@ router.patch(
   controller.reviewSalesRecommendation,
 );
 
+router.patch(
+  "/:kind/:id/:section/:promptVersion/items/:suggestionId/complete",
+  requireBusiness,
+  requireAdmin,
+  controller.resolvePeriod,
+  controller.completeSalesRecommendationAction,
+);
+
 module.exports = router;

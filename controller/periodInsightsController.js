@@ -793,6 +793,22 @@ const periodInsightsController = {
           ? req.body.extra
           : null;
 
+      // System-calculated analytics are only supported by Top Items.
+      let analytics;
+
+      if (req.body?.analytics !== undefined) {
+        if (
+          section !== "top-items" ||
+          !req.body.analytics ||
+          typeof req.body.analytics !== "object" ||
+          Array.isArray(req.body.analytics)
+        ) {
+          return aiFail(res, 400, "INVALID_ANALYTICS");
+        }
+
+        analytics = req.body.analytics;
+      }
+
       const basis =
         req.body?.basis && typeof req.body.basis === "object"
           ? Object.fromEntries(
@@ -858,12 +874,14 @@ const periodInsightsController = {
         items: storedItems,
 
         // Top Items keeps its batch boundaries separately.
-        // Other sections continue using the existing flat items array.
         ...(section === "top-items"
           ? {
               itemBatches: storedItems.length > 0 ? [storedItems] : [],
             }
           : {}),
+
+        // System-calculated analytics, separate from AI-generated cards.
+        ...(analytics !== undefined ? { analytics } : {}),
 
         extra: empty
           ? {
@@ -1327,6 +1345,104 @@ const periodInsightsController = {
 
       return aiSuccess(res, {
         data: result.document.formatted(),
+      });
+    } catch (err) {
+      return internalError(res, err);
+    }
+  },
+
+  /**
+   * Record a successfully applied Sales Recommendation action.
+   *
+   * The actual product price/cost update happens through the POS API.
+   * This endpoint only records the completed action.
+   */
+  async completeSalesRecommendationAction(req, res) {
+    try {
+      const { section, promptVersion, suggestionId } = req.params;
+
+      const { actionType, productId, previousValue, appliedValue } =
+        req.body ?? {};
+
+      if (section !== "sales-recommendations" || !isPeriodSection(section)) {
+        return aiFail(res, 400, "INVALID_SECTION");
+      }
+
+      if (!isPromptVersion(promptVersion)) {
+        return aiFail(res, 400, "INVALID_PROMPT_VERSION");
+      }
+
+      if (
+        typeof suggestionId !== "string" ||
+        !suggestionId.trim() ||
+        suggestionId.length > 200
+      ) {
+        return aiFail(res, 400, "INVALID_SUGGESTION_ID");
+      }
+
+      if (!["price-updated", "cost-price-updated"].includes(actionType)) {
+        return aiFail(res, 400, "INVALID_ACTION_TYPE");
+      }
+
+      if (!isValidMongoId(productId)) {
+        return aiFail(res, 400, "INVALID_PRODUCT_ID");
+      }
+
+      if (
+        typeof previousValue !== "number" ||
+        !Number.isFinite(previousValue) ||
+        previousValue < 0
+      ) {
+        return aiFail(res, 400, "INVALID_PREVIOUS_VALUE");
+      }
+
+      if (
+        typeof appliedValue !== "number" ||
+        !Number.isFinite(appliedValue) ||
+        appliedValue <= 0
+      ) {
+        return aiFail(res, 400, "INVALID_APPLIED_VALUE");
+      }
+
+      if (previousValue === appliedValue) {
+        return aiFail(res, 400, "PRICE_UNCHANGED");
+      }
+
+      const result = await aiInsightsStore.completeSalesRecommendationAction(
+        {
+          businessId: req.businessId,
+          period: req.period,
+          section,
+          promptVersion,
+        },
+        {
+          suggestionId,
+          actionType,
+          productId,
+          previousValue,
+          appliedValue,
+        },
+      );
+
+      if (!result.document) {
+        return aiFail(res, 404, "SUGGESTION_NOT_FOUND");
+      }
+
+      if (result.invalidTransition) {
+        return aiFail(res, 409, "INVALID_ACTION_TRANSITION", {
+          data: result.document.formatted(),
+        });
+      }
+
+      if (result.alreadyApplied && !result.sameAction) {
+        return aiFail(res, 409, "SUGGESTION_ALREADY_APPLIED", {
+          data: result.document.formatted(),
+        });
+      }
+
+      return aiSuccess(res, {
+        data: result.document.formatted(),
+        alreadyApplied: result.alreadyApplied,
       });
     } catch (err) {
       return internalError(res, err);

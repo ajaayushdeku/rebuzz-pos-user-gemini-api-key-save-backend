@@ -78,6 +78,7 @@ const aiInsightsStore = {
       adminId,
       items,
       itemBatches,
+      analytics,
       extra,
       basis,
       resultType = "insight",
@@ -98,6 +99,10 @@ const aiInsightsStore = {
           items,
           extra,
           basis,
+
+          // System-calculated analytics (Top Items only).
+          ...(analytics !== undefined ? { analytics } : {}),
+
           model,
           provider,
           settingsModel,
@@ -131,6 +136,7 @@ const aiInsightsStore = {
     {
       items,
       itemBatches,
+      analytics,
       extra,
       basis,
       resultType = "insight",
@@ -148,6 +154,9 @@ const aiInsightsStore = {
           items,
           extra,
           basis,
+
+          ...(analytics !== undefined ? { analytics } : {}),
+
           model,
           provider,
           settingsModel,
@@ -1135,6 +1144,156 @@ const aiInsightsStore = {
       invalidTransition: Boolean(
         existingStatus && !reviewStatuses.includes(existingStatus.status),
       ),
+    };
+  },
+
+  /**
+   * Record a successfully applied Sales Recommendation action.
+   *
+   * A recommendation can be applied directly or transition from approved
+   * to applied. Disapproved and dismissed recommendations cannot be applied.
+   */
+  async completeSalesRecommendationAction(
+    key,
+    { suggestionId, actionType, productId, previousValue, appliedValue },
+  ) {
+    const identity = keyOf(key);
+    const now = new Date();
+
+    const itemFilter = {
+      ...identity,
+      items: {
+        $elemMatch: {
+          id: suggestionId,
+        },
+      },
+    };
+
+    const actionDetails = {
+      status: "applied",
+      actionType,
+      productId,
+      variantId: null,
+      previousValue,
+      appliedValue,
+      appliedAt: now,
+      dismissedAt: null,
+    };
+
+    // Allow an existing approved recommendation to become applied.
+    let document = await AIInsights.findOneAndUpdate(
+      {
+        ...itemFilter,
+        itemStatuses: {
+          $elemMatch: {
+            suggestionId,
+            status: "approved",
+          },
+        },
+      },
+      {
+        $set: {
+          "itemStatuses.$[entry].status": "applied",
+          "itemStatuses.$[entry].actionType": actionType,
+          "itemStatuses.$[entry].productId": productId,
+          "itemStatuses.$[entry].variantId": null,
+          "itemStatuses.$[entry].previousValue": previousValue,
+          "itemStatuses.$[entry].appliedValue": appliedValue,
+          "itemStatuses.$[entry].appliedAt": now,
+          "itemStatuses.$[entry].dismissedAt": null,
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+        arrayFilters: [
+          {
+            "entry.suggestionId": suggestionId,
+            "entry.status": "approved",
+          },
+        ],
+      },
+    );
+
+    if (document) {
+      return {
+        document,
+        alreadyApplied: false,
+        sameAction: true,
+        invalidTransition: false,
+      };
+    }
+
+    // Create an applied status when the recommendation has no status yet.
+    document = await AIInsights.findOneAndUpdate(
+      {
+        ...itemFilter,
+        itemStatuses: {
+          $not: {
+            $elemMatch: {
+              suggestionId,
+            },
+          },
+        },
+      },
+      {
+        $push: {
+          itemStatuses: {
+            suggestionId,
+            ...actionDetails,
+          },
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+      },
+    );
+
+    if (document) {
+      return {
+        document,
+        alreadyApplied: false,
+        sameAction: true,
+        invalidTransition: false,
+      };
+    }
+
+    // Check whether this is a repeat request or an invalid transition.
+    document = await AIInsights.findOne(identity);
+
+    if (!hasSuggestion(document, suggestionId)) {
+      return {
+        document: null,
+        alreadyApplied: false,
+        sameAction: false,
+        invalidTransition: false,
+      };
+    }
+
+    const existingStatus = findItemStatus(document, suggestionId);
+
+    if (existingStatus?.status === "applied") {
+      const sameAction =
+        existingStatus.actionType === actionType &&
+        String(existingStatus.productId ?? "") === String(productId) &&
+        String(existingStatus.variantId ?? "") === "" &&
+        Number(existingStatus.previousValue) === Number(previousValue) &&
+        Number(existingStatus.appliedValue) === Number(appliedValue);
+
+      return {
+        document,
+        alreadyApplied: true,
+        sameAction,
+        invalidTransition: false,
+      };
+    }
+
+    return {
+      document,
+      alreadyApplied: false,
+      sameAction: false,
+      invalidTransition: true,
     };
   },
 };
