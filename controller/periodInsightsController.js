@@ -48,7 +48,7 @@ const isValidMongoId = (value) =>
 
 /** Roughly four thousand tokens of input, as on the day-scoped route. */
 const MAX_BRIEFING_CHARS = 16_000;
-const MAX_INSTRUCTION_CHARS = 4_000;
+const MAX_INSTRUCTION_CHARS = 8_000;
 
 /** Matches MAX_MORE_BATCHES in the frontend's sections/shared.ts. */
 const MAX_BATCHES = 5;
@@ -343,13 +343,15 @@ const periodInsightsController = {
       const mode = req.body?.mode ?? "ensure";
       const purpose = req.body?.purpose ?? "insight";
 
+      const supportsBatching = ["top-items", "sales-recommendations"].includes(
+        section,
+      );
+
       const batch =
-        section === "top-items" && mode === "more"
-          ? Number(req.body?.batch)
-          : null;
+        supportsBatching && mode === "more" ? Number(req.body?.batch) : null;
 
       if (
-        section === "top-items" &&
+        supportsBatching &&
         mode === "more" &&
         (!Number.isInteger(batch) || batch < 1 || batch >= MAX_BATCHES)
       ) {
@@ -386,7 +388,7 @@ const periodInsightsController = {
 
         // Top Items batches must be requested sequentially.
         // The initial batch is 0, and the first additional batch is 1.
-        if (section === "top-items" && batch !== existing.batches) {
+        if (supportsBatching && batch !== existing.batches) {
           return aiFail(res, 409, "INVALID_BATCH_SEQUENCE");
         }
 
@@ -420,7 +422,9 @@ const periodInsightsController = {
           : "";
 
       if (systemInstruction.length > MAX_INSTRUCTION_CHARS) {
-        return aiFail(res, 400, "INSTRUCTION_TOO_LONG");
+        return aiFail(res, 400, "INSTRUCTION_TOO_LONG", {
+          detail: `System instruction contains ${systemInstruction.length} characters. Maximum allowed is ${MAX_INSTRUCTION_CHARS}.`,
+        });
       }
 
       const responseSchema =
@@ -499,7 +503,7 @@ const periodInsightsController = {
         section,
         promptVersion,
         ...(purpose === "insight" ? [] : [purpose]),
-        ...(section === "top-items"
+        ...(["top-items", "sales-recommendations"].includes(section)
           ? [`batch-${mode === "more" ? req.generation.batch : 0}`]
           : []),
       ].join(":");
@@ -530,7 +534,9 @@ const periodInsightsController = {
 
       // Regenerate always means ask again.
       const canReuseCachedDraft =
-        mode === "ensure" || (section === "top-items" && mode === "more");
+        mode === "ensure" ||
+        (["top-items", "sales-recommendations"].includes(section) &&
+          mode === "more");
 
       if (cached && cacheMatchesCurrentSettings && canReuseCachedDraft) {
         return aiSuccess(res, {
@@ -552,7 +558,8 @@ const periodInsightsController = {
         promptVersion,
         ...(purpose === "insight" ? [] : [purpose]),
         mode,
-        ...(section === "top-items" && mode === "more"
+        ...(["top-items", "sales-recommendations"].includes(section) &&
+        mode === "more"
           ? [`batch-${req.generation.batch}`]
           : []),
       ].join("|");
@@ -724,13 +731,15 @@ const periodInsightsController = {
       const mode = req.body?.mode ?? "ensure";
       const resultType = req.body?.resultType ?? "insight";
 
+      const supportsBatching = ["top-items", "sales-recommendations"].includes(
+        section,
+      );
+
       const batch =
-        section === "top-items" && mode === "more"
-          ? Number(req.body?.batch)
-          : null;
+        supportsBatching && mode === "more" ? Number(req.body?.batch) : null;
 
       if (
-        section === "top-items" &&
+        supportsBatching &&
         mode === "more" &&
         (!Number.isInteger(batch) || batch < 1 || batch >= MAX_BATCHES)
       ) {
@@ -766,6 +775,10 @@ const periodInsightsController = {
       }
 
       const items = Array.isArray(req.body?.items) ? req.body.items : null;
+
+      if (mode === "more" && (!items || empty)) {
+        return aiFail(res, 400, "ITEMS_REQUIRED");
+      }
 
       if (!empty && !items) {
         return aiFail(res, 400, "ITEMS_REQUIRED");
@@ -830,7 +843,7 @@ const periodInsightsController = {
           return aiFail(res, 404, "NOTHING_TO_EXTEND");
         }
 
-        if (section === "top-items" && batch !== existing.batches) {
+        if (supportsBatching && batch !== existing.batches) {
           return aiFail(res, 409, "INVALID_BATCH_SEQUENCE");
         }
 
@@ -847,21 +860,39 @@ const periodInsightsController = {
         }
 
         // Cards already present are dropped rather than shown twice.
+        const getItemIdentity = (item) => {
+          if (!item || typeof item !== "object") return null;
+
+          if (section === "sales-recommendations") {
+            return typeof item.candidateId === "string"
+              ? item.candidateId
+              : null;
+          }
+
+          return item.id ?? null;
+        };
+
         const seen = new Set(
-          existing.items.map((item) => item?.id).filter(Boolean),
+          existing.items.map(getItemIdentity).filter(Boolean),
         );
 
-        const fresh = items.filter((item) => !item?.id || !seen.has(item.id));
+        const fresh = items.filter((item) => {
+          const identity = getItemIdentity(item);
+
+          if (!identity) return true;
+          if (seen.has(identity)) return false;
+
+          seen.add(identity);
+          return true;
+        });
 
         const appended = await aiInsightsStore.appendItems(key, {
           items: fresh,
           model: req.body?.model ?? existing.model,
           generatedAt: new Date(),
-
-          // The caller can indicate that the system has exhausted its ranked
-          // products, even when the final batch contains one or two products.
           noMore: req.body?.noMore === true || fresh.length === 0,
           trackBatch: section === "top-items",
+          incrementBatch: fresh.length > 0,
         });
         return aiSuccess(res, appended.formatted());
       }
@@ -897,7 +928,9 @@ const periodInsightsController = {
         settingsModel: empty ? null : (req.body?.settingsModel ?? null),
 
         generatedAt: new Date(),
-        noMore: section === "top-items" && req.body?.noMore === true,
+        noMore:
+          ["top-items", "sales-recommendations"].includes(section) &&
+          req.body?.noMore === true,
       };
 
       const stored =

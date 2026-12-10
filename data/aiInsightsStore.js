@@ -189,7 +189,14 @@ const aiInsightsStore = {
    */
   async appendItems(
     key,
-    { items, model, generatedAt, noMore = false, trackBatch = false },
+    {
+      items,
+      model,
+      generatedAt,
+      noMore = false,
+      trackBatch = false,
+      incrementBatch = !trackBatch || items.length > 0,
+    },
   ) {
     const push = {
       // Maintain the existing flat items array.
@@ -213,7 +220,7 @@ const aiInsightsStore = {
     };
 
     // An empty exhaustion request must not count as another generated batch.
-    if (!trackBatch || items.length > 0) {
+    if (incrementBatch) {
       update.$inc = {
         batches: 1,
       };
