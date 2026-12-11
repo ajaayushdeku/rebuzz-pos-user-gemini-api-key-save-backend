@@ -1162,7 +1162,15 @@ const aiInsightsStore = {
    */
   async completeSalesRecommendationAction(
     key,
-    { suggestionId, actionType, productId, previousValue, appliedValue },
+    {
+      suggestionId,
+      actionType,
+      productId,
+      previousValue,
+      appliedValue,
+      discountId,
+      offerId,
+    },
   ) {
     const identity = keyOf(key);
     const now = new Date();
@@ -1176,18 +1184,21 @@ const aiInsightsStore = {
       },
     };
 
+    // Store only the fields relevant to the selected action.
     const actionDetails = {
       status: "applied",
       actionType,
-      productId,
+      productId: productId ?? null,
       variantId: null,
-      previousValue,
-      appliedValue,
+      discountId: discountId ?? null,
+      offerId: offerId ?? null,
+      previousValue: previousValue ?? null,
+      appliedValue: appliedValue ?? null,
       appliedAt: now,
       dismissedAt: null,
     };
 
-    // Allow an existing approved recommendation to become applied.
+    // Allow an approved recommendation to become applied.
     let document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
@@ -1202,10 +1213,12 @@ const aiInsightsStore = {
         $set: {
           "itemStatuses.$[entry].status": "applied",
           "itemStatuses.$[entry].actionType": actionType,
-          "itemStatuses.$[entry].productId": productId,
+          "itemStatuses.$[entry].productId": actionDetails.productId,
           "itemStatuses.$[entry].variantId": null,
-          "itemStatuses.$[entry].previousValue": previousValue,
-          "itemStatuses.$[entry].appliedValue": appliedValue,
+          "itemStatuses.$[entry].discountId": actionDetails.discountId,
+          "itemStatuses.$[entry].offerId": actionDetails.offerId,
+          "itemStatuses.$[entry].previousValue": actionDetails.previousValue,
+          "itemStatuses.$[entry].appliedValue": actionDetails.appliedValue,
           "itemStatuses.$[entry].appliedAt": now,
           "itemStatuses.$[entry].dismissedAt": null,
         },
@@ -1231,7 +1244,7 @@ const aiInsightsStore = {
       };
     }
 
-    // Create an applied status when the recommendation has no status yet.
+    // Create an applied status when no status exists yet.
     document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
@@ -1281,12 +1294,34 @@ const aiInsightsStore = {
     const existingStatus = findItemStatus(document, suggestionId);
 
     if (existingStatus?.status === "applied") {
-      const sameAction =
-        existingStatus.actionType === actionType &&
-        String(existingStatus.productId ?? "") === String(productId) &&
-        String(existingStatus.variantId ?? "") === "" &&
-        Number(existingStatus.previousValue) === Number(previousValue) &&
-        Number(existingStatus.appliedValue) === Number(appliedValue);
+      let sameAction = false;
+
+      switch (actionType) {
+        case "price-updated":
+        case "cost-price-updated":
+          sameAction =
+            existingStatus.actionType === actionType &&
+            String(existingStatus.productId ?? "") ===
+              String(productId ?? "") &&
+            Number(existingStatus.previousValue) === Number(previousValue) &&
+            Number(existingStatus.appliedValue) === Number(appliedValue);
+          break;
+
+        case "discount-applied":
+          sameAction =
+            existingStatus.actionType === actionType &&
+            String(existingStatus.productId ?? "") ===
+              String(productId ?? "") &&
+            String(existingStatus.discountId ?? "") ===
+              String(discountId ?? "");
+          break;
+
+        case "promotion-created":
+          sameAction =
+            existingStatus.actionType === actionType &&
+            String(existingStatus.offerId ?? "") === String(offerId ?? "");
+          break;
+      }
 
       return {
         document,

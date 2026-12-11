@@ -1394,8 +1394,14 @@ const periodInsightsController = {
     try {
       const { section, promptVersion, suggestionId } = req.params;
 
-      const { actionType, productId, previousValue, appliedValue } =
-        req.body ?? {};
+      const {
+        actionType,
+        productId,
+        previousValue,
+        appliedValue,
+        discountId,
+        offerId,
+      } = req.body ?? {};
 
       if (section !== "sales-recommendations" || !isPeriodSection(section)) {
         return aiFail(res, 400, "INVALID_SECTION");
@@ -1413,32 +1419,61 @@ const periodInsightsController = {
         return aiFail(res, 400, "INVALID_SUGGESTION_ID");
       }
 
-      if (!["price-updated", "cost-price-updated"].includes(actionType)) {
+      const supportedActions = [
+        "price-updated",
+        "cost-price-updated",
+        "discount-applied",
+        "promotion-created",
+      ];
+
+      if (!supportedActions.includes(actionType)) {
         return aiFail(res, 400, "INVALID_ACTION_TYPE");
       }
 
-      if (!isValidMongoId(productId)) {
-        return aiFail(res, 400, "INVALID_PRODUCT_ID");
-      }
-
+      // Price and cost updates.
       if (
-        typeof previousValue !== "number" ||
-        !Number.isFinite(previousValue) ||
-        previousValue < 0
+        actionType === "price-updated" ||
+        actionType === "cost-price-updated"
       ) {
-        return aiFail(res, 400, "INVALID_PREVIOUS_VALUE");
+        if (!isValidMongoId(productId)) {
+          return aiFail(res, 400, "INVALID_PRODUCT_ID");
+        }
+
+        if (
+          typeof previousValue !== "number" ||
+          !Number.isFinite(previousValue) ||
+          previousValue < 0
+        ) {
+          return aiFail(res, 400, "INVALID_PREVIOUS_VALUE");
+        }
+
+        if (
+          typeof appliedValue !== "number" ||
+          !Number.isFinite(appliedValue) ||
+          appliedValue <= 0
+        ) {
+          return aiFail(res, 400, "INVALID_APPLIED_VALUE");
+        }
+
+        if (previousValue === appliedValue) {
+          return aiFail(res, 400, "VALUE_UNCHANGED");
+        }
       }
 
-      if (
-        typeof appliedValue !== "number" ||
-        !Number.isFinite(appliedValue) ||
-        appliedValue <= 0
-      ) {
-        return aiFail(res, 400, "INVALID_APPLIED_VALUE");
+      // Product-specific discount.
+      if (actionType === "discount-applied") {
+        if (!isValidMongoId(productId)) {
+          return aiFail(res, 400, "INVALID_PRODUCT_ID");
+        }
+
+        if (!isValidMongoId(discountId)) {
+          return aiFail(res, 400, "INVALID_DISCOUNT_ID");
+        }
       }
 
-      if (previousValue === appliedValue) {
-        return aiFail(res, 400, "PRICE_UNCHANGED");
+      // Whole-order promotional offer.
+      if (actionType === "promotion-created" && !isValidMongoId(offerId)) {
+        return aiFail(res, 400, "INVALID_OFFER_ID");
       }
 
       const result = await aiInsightsStore.completeSalesRecommendationAction(
@@ -1451,9 +1486,11 @@ const periodInsightsController = {
         {
           suggestionId,
           actionType,
-          productId,
-          previousValue,
-          appliedValue,
+          productId: productId ?? null,
+          previousValue: previousValue ?? null,
+          appliedValue: appliedValue ?? null,
+          discountId: discountId ?? null,
+          offerId: offerId ?? null,
         },
       );
 

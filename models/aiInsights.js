@@ -81,6 +81,7 @@ const itemStatusSchema = new mongoose.Schema(
         "product-created",
         "discount-created",
         "discount-updated",
+        "promotion-created",
 
         null,
       ],
@@ -672,11 +673,12 @@ aiInsightsSchema.methods.formatted = function () {
 
     const { solution, ...itemWithoutSolution } = item;
 
-    const canShowSolution = ["approved", "applied"].includes(status?.status);
+    const canShowSolution =
+      item.recommendation?.type === "visibility" ||
+      ["approved", "applied"].includes(status?.status);
 
     const formattedItem =
       isSalesRecommendation && !canShowSolution ? itemWithoutSolution : item;
-
     return {
       ...formattedItem,
 
