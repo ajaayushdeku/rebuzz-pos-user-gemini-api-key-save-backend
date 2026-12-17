@@ -23,4 +23,9 @@ router.use(
 router.use("/ai-design/settings", require("../api/business/aiDesignSettings"));
 router.use("/ai-design", require("../api/business/aiDesign"));
 
+router.use(
+  "/product-sales-history",
+  require("../api/business/productSalesHistory"),
+);
+
 module.exports = router;
