@@ -2,8 +2,28 @@ const { AIInsightCache } = require("../models");
 const { generateWithFallback } = require("../helpers/aiProviders/fallback");
 const { runOnce } = require("../helpers/inFlight");
 
-const RESTOCK_CACHE_VERSION = "v2";
+const RESTOCK_CACHE_VERSION = "v4";
 const RESTOCK_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+// Separate queues for receipt updates.
+// Unlike runOnce, this executes every queued operation sequentially.
+const receiptQueues = new Map();
+
+const runSerial = async (key, work) => {
+  const previous = receiptQueues.get(key) || Promise.resolve();
+
+  const current = previous.catch(() => {}).then(work);
+
+  receiptQueues.set(key, current);
+
+  try {
+    return await current;
+  } finally {
+    if (receiptQueues.get(key) === current) {
+      receiptQueues.delete(key);
+    }
+  }
+};
 
 const getKathmanduDate = () =>
   new Intl.DateTimeFormat("en-CA", {
@@ -15,6 +35,26 @@ const getKathmanduDate = () =>
 
 const getRestockCacheKey = (today, version = RESTOCK_CACHE_VERSION) =>
   `inventory-restock:${version}:${today}`;
+
+const getRestockBatchPrefix = (today) => `${getRestockCacheKey(today)}:`;
+
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Validate the frontend-generated batch cache key.
+ *
+ * Expected format:
+ * inventory-restock:v3:YYYY-MM-DD:<24-character hexadecimal hash>
+ */
+const isValidBatchCacheKey = (cacheKey, today) => {
+  if (typeof cacheKey !== "string" || cacheKey.length > 120) {
+    return false;
+  }
+
+  const escapedPrefix = escapeRegex(getRestockBatchPrefix(today));
+
+  return new RegExp(`^${escapedPrefix}[a-f0-9]{24}$`).test(cacheKey);
+};
 
 const settingsSignature = ({ providerId, credentials }) =>
   `${providerId}:${credentials?.model || ""}`;
@@ -51,7 +91,6 @@ const preserveReceiptProgress = (newInsights, previousInsights) => {
       (item) => item.stockUnitId === progress.stockUnitId,
     );
 
-    // Preserve progress only while the item remains a restock recommendation.
     if (!updatedSuggestion || updatedSuggestion.type !== "restock") {
       return [];
     }
@@ -91,27 +130,78 @@ const toCacheResponse = (record, today) => ({
   model: record.model,
   provider: record.provider,
   usage: null,
-  generatedAt: record.generatedAt.toISOString(),
+  generatedAt: new Date(record.generatedAt).toISOString(),
   cached: true,
   today,
 });
 
 /**
- * Assign a server-controlled daily cache key before the existing
- * aiInsightsController.prepare middleware runs.
+ * Preserve and validate the frontend-generated batch cache key.
  */
 const attachCacheKey = (req, res, next) => {
   const today = getKathmanduDate();
-  const cacheKey = getRestockCacheKey(today);
+  const cacheKey = req.body?.cacheKey;
+
+  const valid = isValidBatchCacheKey(cacheKey, today);
+
+  console.log("[inventory-restock] cache validation:", {
+    today,
+    receivedCacheKey: cacheKey,
+    valid,
+  });
+
+  if (!valid) {
+    return res.status(400).json({
+      error: "INVALID_RESTOCK_CACHE_KEY",
+    });
+  }
 
   req.inventoryRestock = { today, cacheKey };
 
-  req.body = {
-    ...req.body,
-    cacheKey,
-  };
-
   next();
+};
+
+/**
+ * Find the batch containing a particular stock unit.
+ *
+ * A stock unit should belong to exactly one generated batch.
+ */
+const findReceiptRecord = async (businessId, today, stockUnitId) => {
+  const prefix = getRestockBatchPrefix(today);
+
+  const records = await AIInsightCache.find({
+    businessId,
+    cacheKey: {
+      $regex: `^${escapeRegex(prefix)}`,
+    },
+    expiresAt: { $gt: new Date() },
+  });
+
+  const matchingRecords = records.filter((record) => {
+    const suggestions = Array.isArray(record.insights?.suggestions)
+      ? record.insights.suggestions
+      : [];
+
+    return suggestions.some((item) => item.stockUnitId === stockUnitId);
+  });
+
+  if (matchingRecords.length > 1) {
+    return {
+      error: "MULTIPLE_RESTOCK_BATCHES_FOUND",
+      status: 409,
+    };
+  }
+
+  if (matchingRecords.length === 0) {
+    return {
+      error: "RESTOCK_SUGGESTION_NOT_FOUND",
+      status: 404,
+    };
+  }
+
+  return {
+    record: matchingRecords[0],
+  };
 };
 
 /**
@@ -141,27 +231,32 @@ const recordReceipt = async (req, res) => {
     const normalizedReceiptId = receiptId.trim();
 
     const today = getKathmanduDate();
-    const cacheKey = getRestockCacheKey(today);
 
-    // Separate lock from generation because the operations return
-    // different result shapes.
-    const lockKey = `${req.businessId}:${cacheKey}:receipt`;
+    // Serialize receipt updates for the same stock unit.
+    // Different receipt IDs are still processed independently.
+    const lockKey = [
+      req.businessId,
+      today,
+      "receipt",
+      normalizedStockUnitId,
+    ].join(":");
 
-    const { result } = await runOnce(lockKey, async () => {
-      const record = await AIInsightCache.findOne({
-        businessId: req.businessId,
-        cacheKey,
-        expiresAt: { $gt: new Date() },
-      });
+    const result = await runSerial(lockKey, async () => {
+      const lookup = await findReceiptRecord(
+        req.businessId,
+        today,
+        normalizedStockUnitId,
+      );
 
-      if (!record) {
+      if (lookup.error) {
         return {
           ok: false,
-          status: 404,
-          error: "RESTOCK_RECORD_NOT_FOUND",
+          status: lookup.status,
+          error: lookup.error,
         };
       }
 
+      const record = lookup.record;
       const insights = record.insights || {};
 
       const suggestions = Array.isArray(insights.suggestions)
@@ -180,7 +275,6 @@ const recordReceipt = async (req, res) => {
         };
       }
 
-      // Only actual restock recommendations can have receiving progress.
       if (suggestion.type !== "restock") {
         return {
           ok: false,
@@ -216,7 +310,7 @@ const recordReceipt = async (req, res) => {
         ? [...existingProgress.receipts]
         : [];
 
-      // Prevent the same receipt request from being counted twice.
+      // Prevent the same receipt from being counted twice.
       if (receipts.some((item) => item.receiptId === normalizedReceiptId)) {
         return {
           ok: true,
@@ -225,7 +319,12 @@ const recordReceipt = async (req, res) => {
         };
       }
 
-      const previousReceived = existingProgress?.receivedQuantity || 0;
+      const previousReceived = Number.isSafeInteger(
+        existingProgress?.receivedQuantity,
+      )
+        ? existingProgress.receivedQuantity
+        : 0;
+
       const totalReceived = previousReceived + receivedQuantity;
 
       if (!Number.isSafeInteger(totalReceived)) {
@@ -239,7 +338,6 @@ const recordReceipt = async (req, res) => {
       const remainingQuantity = Math.max(suggestedRestock - totalReceived, 0);
 
       const status = getReceiptStatus(totalReceived, suggestedRestock);
-
       const receivedAt = new Date();
 
       receipts.push({
@@ -264,7 +362,6 @@ const recordReceipt = async (req, res) => {
         receiptProgress.push(updatedProgress);
       }
 
-      // Preserve all other insight data and update only receipt progress.
       record.set("insights", {
         ...insights,
         receiptProgress,
@@ -316,7 +413,7 @@ const inventoryRestockController = {
       const lockKey = `${req.businessId}:${cacheKey}`;
 
       const { shared, result: outcome } = await runOnce(lockKey, async () => {
-        // Check today's v2 cache again inside the lock.
+        // Look up this exact batch, not the entire day's restock generation.
         const existing = await AIInsightCache.findOne({
           businessId: req.businessId,
           cacheKey,
@@ -335,6 +432,17 @@ const inventoryRestockController = {
             data: toCacheResponse(existing, today),
           };
         }
+
+        console.log("[inventory-restock] request sizes:", {
+          briefingLength: insight.briefing?.length ?? 0,
+          systemInstructionLength: insight.systemInstruction?.length ?? 0,
+          responseSchemaLength: JSON.stringify(insight.responseSchema || {})
+            .length,
+          totalLength:
+            (insight.briefing?.length ?? 0) +
+            (insight.systemInstruction?.length ?? 0) +
+            JSON.stringify(insight.responseSchema || {}).length,
+        });
 
         const generated = await generateWithFallback({
           businessId: req.businessId,
@@ -379,14 +487,23 @@ const inventoryRestockController = {
           };
         }
 
-        // Prefer existing v2 progress. If this is the first v2 generation,
-        // migrate receipt history from today's v1 record.
-        const previous =
-          existing ||
-          (await AIInsightCache.findOne({
+        // Preserve progress from this batch if it already exists.
+        // Otherwise, migrate matching progress from the old daily cache.
+        let previous = existing;
+
+        if (!previous) {
+          previous = await AIInsightCache.findOne({
+            businessId: req.businessId,
+            cacheKey: getRestockCacheKey(today, "v2"),
+          }).lean();
+        }
+
+        if (!previous) {
+          previous = await AIInsightCache.findOne({
             businessId: req.businessId,
             cacheKey: getRestockCacheKey(today, "v1"),
-          }).lean());
+          }).lean();
+        }
 
         insights = preserveReceiptProgress(insights, previous?.insights);
 
@@ -443,8 +560,6 @@ const inventoryRestockController = {
       return res.json({
         data: {
           ...outcome.data,
-          // A caller that joined an existing run did not generate another
-          // provider request.
           cached: outcome.data.cached || shared,
           shared,
         },
