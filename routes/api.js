@@ -8,6 +8,12 @@ router.use("/ai-insights", require("../api/business/aiInsights"));
 // Period insights.
 router.use("/period-insights", require("../api/business/periodInsights"));
 
+// Isolated AI Insights V2 action tracking for testing; legacy routes remain unchanged.
+router.use(
+  "/ai-insights-v2-test",
+  require("../api/business/aiInsightsV2Test"),
+);
+
 // Festival Prep offer completion.
 router.use(
   "/festival-prep-actions",
