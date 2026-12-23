@@ -22,6 +22,7 @@
 const SECTIONS = {
   pricing: { scope: "period" },
   "slow-items": { scope: "period" },
+  "no-sales-items": { scope: "period" },
   "menu-suggestions": { scope: "period", supportsMore: true },
   "sales-recommendations": { scope: "period", supportsMore: true },
   "top-items": { scope: "period", supportsMore: true },
