@@ -20,14 +20,14 @@ const ACTION_TYPES = new Set([
 // deliberately absent because they are not executable POS operations.
 const SECTION_ACTIONS = {
   pricing: ["price-updated", "discount-removed", "promotion-created", "discount-created"],
-  "slow-items": ["price-updated", "promotion-created", "discount-created"],
-  "no-sales-items": ["price-updated", "promotion-created", "discount-created"],
+  "slow-items": ["price-updated", "promotion-created"],
+  "no-sales-items": ["price-updated", "promotion-created"],
   "menu-suggestions": ["catalogue-item-created", "addon-created", "addon-added"],
   "sales-recommendations": ["price-updated", "cost-price-updated", "inventory-updated"],
 };
 
 const isMongoId = (value) =>
-  typeof value === "string" && /^[a-f\\d]{24}$/i.test(value);
+  typeof value === "string" && /^[a-f\d]{24}$/i.test(value);
 
 const optionalIdFields = [
   "productId",
