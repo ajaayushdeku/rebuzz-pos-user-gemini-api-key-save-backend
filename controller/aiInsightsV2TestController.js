@@ -93,6 +93,18 @@ const controller = {
         return aiFail(res, 400, "ACTION_NOT_ALLOWED_FOR_SECTION");
       }
 
+      const requiredReferences = {
+        "price-updated": ["productId"],
+        "cost-price-updated": ["productId"],
+        "discount-removed": ["productId"],
+        "promotion-created": ["offerId"],
+        "discount-created": ["discountId"],
+        "catalogue-item-created": ["productId"],
+        "addon-created": ["addonId"],
+        "addon-added": ["productId", "addonId"],
+        "inventory-updated": ["productId"],
+      };
+
       const action = { actionId, actionType };
 
       for (const field of optionalIdFields) {
@@ -101,6 +113,26 @@ const controller = {
           return aiFail(res, 400, `INVALID_${field.replace(/Id$/, "").toUpperCase()}_ID`);
         }
         action[field] = value ?? null;
+      }
+
+      for (const field of requiredReferences[actionType]) {
+        if (!action[field]) {
+          return aiFail(res, 400, `REQUIRED_${field.replace(/Id$/, "").toUpperCase()}_ID`);
+        }
+      }
+
+      if (
+        actionType === "price-updated" &&
+        (typeof appliedValue !== "number" || !Number.isFinite(appliedValue) || appliedValue <= 0)
+      ) {
+        return aiFail(res, 400, "INVALID_APPLIED_PRICE");
+      }
+
+      if (
+        actionType === "cost-price-updated" &&
+        (typeof appliedValue !== "number" || !Number.isFinite(appliedValue) || appliedValue < 0)
+      ) {
+        return aiFail(res, 400, "INVALID_APPLIED_COST_PRICE");
       }
 
       for (const [field, value] of Object.entries({ previousValue, appliedValue })) {
