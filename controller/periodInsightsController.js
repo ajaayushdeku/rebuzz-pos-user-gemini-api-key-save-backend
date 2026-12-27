@@ -1269,6 +1269,218 @@ const periodInsightsController = {
   },
 
   /**
+   * Record a successfully completed POS action for an insight suggestion.
+   * The POS operation itself is handled by the frontend through existing APIs.
+   */
+  async recordCompletedAction(req, res) {
+    try {
+      const { section, promptVersion, suggestionId } = req.params;
+
+      const {
+        actionId,
+        actionType,
+        expectedActionCount,
+        productId,
+        variantId,
+        discountId,
+        offerId,
+        addonId,
+        previousValue,
+        appliedValue,
+        details,
+      } = req.body ?? {};
+
+      const allowedActions = {
+        pricing: [
+          "price-updated",
+          "discount-removed",
+          "promotion-created",
+          "discount-created",
+        ],
+        "slow-items": ["price-updated", "promotion-created"],
+        "no-sales": ["price-updated", "promotion-created"],
+        "no-sales-items": ["price-updated", "promotion-created"],
+        "sales-recommendations": [
+          "price-updated",
+          "cost-price-updated",
+          "inventory-updated",
+        ],
+        "menu-suggestions": [
+          "catalogue-item-created",
+          "addon-created",
+          "addon-added",
+        ],
+      };
+
+      if (!isSectionName(section) || !isPeriodSection(section)) {
+        return aiFail(res, 400, "INVALID_SECTION");
+      }
+
+      if (!isPromptVersion(promptVersion)) {
+        return aiFail(res, 400, "INVALID_PROMPT_VERSION");
+      }
+
+      if (
+        typeof suggestionId !== "string" ||
+        !suggestionId.trim() ||
+        suggestionId.length > 200
+      ) {
+        return aiFail(res, 400, "INVALID_SUGGESTION_ID");
+      }
+
+      if (
+        typeof actionId !== "string" ||
+        !actionId.trim() ||
+        actionId.length > 100
+      ) {
+        return aiFail(res, 400, "INVALID_ACTION_ID");
+      }
+
+      if (!allowedActions[section]?.includes(actionType)) {
+        return aiFail(res, 400, "INVALID_ACTION_TYPE");
+      }
+
+      if (![1, 2].includes(expectedActionCount)) {
+        return aiFail(res, 400, "INVALID_EXPECTED_ACTION_COUNT");
+      }
+
+      const ids = {
+        productId,
+        variantId,
+        discountId,
+        offerId,
+        addonId,
+      };
+
+      for (const [field, value] of Object.entries(ids)) {
+        if (value != null && !isValidMongoId(value)) {
+          return aiFail(
+            res,
+            400,
+            `INVALID_${field.replace(/[A-Z]/g, (c) => `_${c}`).toUpperCase()}`,
+          );
+        }
+      }
+
+      for (const [field, value] of Object.entries({
+        previousValue,
+        appliedValue,
+      })) {
+        if (
+          value != null &&
+          (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+        ) {
+          return aiFail(res, 400, `INVALID_${field.toUpperCase()}`);
+        }
+      }
+
+      if (["price-updated", "cost-price-updated"].includes(actionType)) {
+        const invalidValues =
+          !productId ||
+          typeof previousValue !== "number" ||
+          typeof appliedValue !== "number" ||
+          previousValue === appliedValue ||
+          (actionType === "price-updated" && appliedValue <= 0);
+
+        if (invalidValues) {
+          return aiFail(res, 400, "INVALID_ACTION_VALUES");
+        }
+      }
+
+      if (
+        ["discount-removed", "discount-created"].includes(actionType) &&
+        (!productId || !discountId)
+      ) {
+        return aiFail(res, 400, "PRODUCT_AND_DISCOUNT_REQUIRED");
+      }
+
+      if (actionType === "promotion-created" && !offerId) {
+        return aiFail(res, 400, "OFFER_ID_REQUIRED");
+      }
+
+      if (actionType === "catalogue-item-created" && !productId) {
+        return aiFail(res, 400, "PRODUCT_ID_REQUIRED");
+      }
+
+      if (actionType === "addon-created" && !addonId) {
+        return aiFail(res, 400, "ADDON_ID_REQUIRED");
+      }
+
+      if (actionType === "addon-added" && (!addonId || !productId)) {
+        return aiFail(res, 400, "PRODUCT_AND_ADDON_REQUIRED");
+      }
+
+      if (actionType === "inventory-updated" && !productId) {
+        return aiFail(res, 400, "PRODUCT_ID_REQUIRED");
+      }
+
+      if (
+        details != null &&
+        (typeof details !== "object" ||
+          Array.isArray(details) ||
+          JSON.stringify(details).length > 4000)
+      ) {
+        return aiFail(res, 400, "INVALID_ACTION_DETAILS");
+      }
+
+      const result = await aiInsightsStore.recordCompletedAction(
+        {
+          businessId: req.businessId,
+          period: req.period,
+          section,
+          promptVersion,
+        },
+        {
+          suggestionId,
+          actionId,
+          actionType,
+          expectedActionCount,
+          productId: productId ?? null,
+          variantId: variantId ?? null,
+          discountId: discountId ?? null,
+          offerId: offerId ?? null,
+          addonId: addonId ?? null,
+          previousValue: previousValue ?? null,
+          appliedValue: appliedValue ?? null,
+          details: details ?? null,
+        },
+      );
+
+      if (!result.document) {
+        return aiFail(res, 404, "SUGGESTION_NOT_FOUND");
+      }
+
+      const data = result.document.formatted();
+
+      if (result.planMismatch) {
+        return aiFail(res, 409, "ACTION_PLAN_MISMATCH", { data });
+      }
+
+      if (result.limitReached) {
+        return aiFail(res, 409, "ACTION_LIMIT_REACHED", { data });
+      }
+
+      if (result.invalidTransition) {
+        return aiFail(res, 409, "INVALID_ACTION_TRANSITION", { data });
+      }
+
+      if (result.alreadyRecorded && !result.sameAction) {
+        return aiFail(res, 409, "ACTION_ALREADY_RECORDED", { data });
+      }
+
+      return aiSuccess(res, {
+        data,
+        alreadyRecorded: result.alreadyRecorded === true,
+      });
+    } catch (err) {
+      console.error("[recordCompletedAction] Error:", err);
+      console.error(err.stack);
+
+      return internalError(res, err);
+    }
+  },
+
+  /**
    * Dismiss a Pricing Opportunities suggestion.
    *
    * An applied pricing action cannot be dismissed.

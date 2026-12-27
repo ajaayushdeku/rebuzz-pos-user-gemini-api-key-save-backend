@@ -26,6 +26,85 @@ const { PERIOD_KINDS } = require("../helpers/analyticsPeriods");
  * readable until it is deliberately removed.
  */
 
+const insightActionSchema = new mongoose.Schema(
+  {
+    actionId: {
+      type: String,
+      required: true,
+    },
+
+    actionType: {
+      type: String,
+      enum: [
+        "price-updated",
+        "cost-price-updated",
+        "discount-removed",
+        "promotion-created",
+        "discount-created",
+        "catalogue-item-created",
+        "addon-created",
+        "addon-added",
+        "inventory-updated",
+      ],
+      required: true,
+    },
+
+    // An action is recorded only after its POS operation succeeds.
+    status: {
+      type: String,
+      enum: ["completed"],
+      default: "completed",
+      required: true,
+    },
+
+    productId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    variantId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    discountId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    offerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    addonId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    previousValue: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+
+    appliedValue: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+
+    details: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+
+    completedAt: {
+      type: Date,
+      default: Date.now,
+    },
+  },
+  { _id: false },
+);
+
 const itemStatusSchema = new mongoose.Schema(
   {
     suggestionId: {
@@ -37,6 +116,7 @@ const itemStatusSchema = new mongoose.Schema(
       type: String,
       enum: [
         "added",
+        "partially_applied",
         "dismissed",
         "applied",
         "approved",
@@ -132,11 +212,28 @@ const itemStatusSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+
+    actions: {
+      type: [insightActionSchema],
+      default: [],
+      validate: {
+        validator: (actions) => actions.length <= 2,
+        message: "A suggestion can have a maximum of two executable actions.",
+      },
+    },
+
+    plannedActionCount: {
+      type: Number,
+      enum: [1, 2],
+      default: null,
+    },
+
     actionError: {
       type: String,
       default: null,
     },
   },
+
   { _id: false },
 );
 
@@ -679,8 +776,75 @@ aiInsightsSchema.methods.formatted = function () {
 
     const formattedItem =
       isSalesRecommendation && !canShowSolution ? itemWithoutSolution : item;
+
+    // Merge persisted completion records into the original planned actions.
+    // Never replace the AI-generated action definitions with tracking records.
+    const recordedActionsById = new Map(
+      (status?.actions ?? []).map((action) => [
+        String(action.actionId),
+        action,
+      ]),
+    );
+
+    const formattedActions = Array.isArray(item.actions)
+      ? item.actions.map((plannedAction) => {
+          const recordedAction = recordedActionsById.get(
+            String(plannedAction.actionId),
+          );
+
+          // This planned action has not been completed yet.
+          if (!recordedAction) {
+            return plannedAction;
+          }
+
+          // Preserve the original AI action definition and add completion metadata.
+          return {
+            ...plannedAction,
+            status: "completed",
+
+            ...(recordedAction.productId
+              ? { completedProductId: String(recordedAction.productId) }
+              : {}),
+
+            ...(recordedAction.variantId
+              ? { completedVariantId: String(recordedAction.variantId) }
+              : {}),
+
+            ...(recordedAction.discountId
+              ? { completedDiscountId: String(recordedAction.discountId) }
+              : {}),
+
+            ...(recordedAction.offerId
+              ? { completedOfferId: String(recordedAction.offerId) }
+              : {}),
+
+            ...(recordedAction.addonId
+              ? { completedAddonId: String(recordedAction.addonId) }
+              : {}),
+
+            ...(recordedAction.previousValue != null
+              ? { previousValue: recordedAction.previousValue }
+              : {}),
+
+            ...(recordedAction.appliedValue != null
+              ? { appliedValue: recordedAction.appliedValue }
+              : {}),
+
+            ...(recordedAction.details != null
+              ? { completionDetails: recordedAction.details }
+              : {}),
+
+            ...(recordedAction.completedAt
+              ? { completedAt: recordedAction.completedAt.toISOString() }
+              : {}),
+          };
+        })
+      : null;
+
     return {
       ...formattedItem,
+
+      ...(formattedActions ? { actions: formattedActions } : {}),
 
       // Persisted owner decision takes precedence over any stored item value.
       status: status?.status ?? "suggested",

@@ -155,4 +155,12 @@ router.patch(
   controller.completeSalesRecommendationAction,
 );
 
+router.post(
+  "/:kind/:id/:section/:promptVersion/items/:suggestionId/actions/complete",
+  requireBusiness,
+  requireAdmin,
+  controller.resolvePeriod,
+  controller.recordCompletedAction,
+);
+
 module.exports = router;

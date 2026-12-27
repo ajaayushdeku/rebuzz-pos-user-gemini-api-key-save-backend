@@ -1051,6 +1051,332 @@ const aiInsightsStore = {
   },
 
   /**
+   * Record one successfully completed POS action for an insight suggestion.
+   * A suggestion can have a maximum of two executable actions.
+   */
+  async recordCompletedAction(
+    key,
+    {
+      suggestionId,
+      actionId,
+      actionType,
+      productId = null,
+      variantId = null,
+      discountId = null,
+      offerId = null,
+      addonId = null,
+      previousValue = null,
+      appliedValue = null,
+      details = null,
+      expectedActionCount,
+    },
+  ) {
+    const identity = keyOf(key);
+
+    if (![1, 2].includes(expectedActionCount)) {
+      throw new Error("expectedActionCount must be 1 or 2");
+    }
+
+    const action = {
+      actionId,
+      actionType,
+      status: "completed",
+      productId,
+      variantId,
+      discountId,
+      offerId,
+      addonId,
+      previousValue,
+      appliedValue,
+      details,
+      completedAt: new Date(),
+    };
+
+    const itemFilter = {
+      ...identity,
+      items: {
+        $elemMatch: { id: suggestionId },
+      },
+    };
+
+    const validStatusFilter = {
+      suggestionId,
+      status: { $nin: ["dismissed", "disapproved"] },
+    };
+
+    /**
+     * Checks the existing status entry, its planned count, completed action
+     * count, and duplicate action ID in the same atomic database operation.
+     */
+    const buildExistingStatusFilter = (expectedExistingCount) => ({
+      ...itemFilter,
+
+      itemStatuses: {
+        $elemMatch: validStatusFilter,
+      },
+
+      $expr: {
+        $let: {
+          vars: {
+            matchingStatuses: {
+              $filter: {
+                input: { $ifNull: ["$itemStatuses", []] },
+                as: "entry",
+                cond: {
+                  $eq: ["$$entry.suggestionId", suggestionId],
+                },
+              },
+            },
+          },
+
+          in: {
+            $let: {
+              vars: {
+                entry: {
+                  $arrayElemAt: ["$$matchingStatuses", 0],
+                },
+              },
+
+              in: {
+                $and: [
+                  {
+                    $eq: [{ $size: "$$matchingStatuses" }, 1],
+                  },
+                  {
+                    $in: [
+                      "$$entry.plannedActionCount",
+                      [null, expectedActionCount],
+                    ],
+                  },
+                  {
+                    $eq: [
+                      {
+                        $size: {
+                          $ifNull: ["$$entry.actions", []],
+                        },
+                      },
+                      expectedExistingCount,
+                    ],
+                  },
+                  {
+                    $not: [
+                      {
+                        $in: [
+                          actionId,
+                          {
+                            $map: {
+                              input: {
+                                $ifNull: ["$$entry.actions", []],
+                              },
+                              as: "existingAction",
+                              in: "$$existingAction.actionId",
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const updateOptions = {
+      new: true,
+      runValidators: true,
+      arrayFilters: [
+        {
+          $and: [
+            { "entry.suggestionId": suggestionId },
+            {
+              "entry.status": {
+                $nin: ["dismissed", "disapproved"],
+              },
+            },
+            {
+              $or: [
+                { "entry.plannedActionCount": null },
+                {
+                  "entry.plannedActionCount": expectedActionCount,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    /**
+     * Append an action only when the existing count and planned count match.
+     * The document filter and update happen atomically.
+     */
+    const appendExistingAction = async (expectedExistingCount, status) =>
+      AIInsights.findOneAndUpdate(
+        buildExistingStatusFilter(expectedExistingCount),
+        {
+          $push: {
+            "itemStatuses.$[entry].actions": action,
+          },
+          $set: {
+            "itemStatuses.$[entry].plannedActionCount": expectedActionCount,
+            "itemStatuses.$[entry].status": status,
+          },
+        },
+        updateOptions,
+      );
+
+    // The final action completes the plan.
+    let document = await appendExistingAction(
+      expectedActionCount - 1,
+      "applied",
+    );
+
+    // For a two-action plan, the first action leaves it partially applied.
+    if (!document && expectedActionCount === 2) {
+      document = await appendExistingAction(0, "partially_applied");
+    }
+
+    if (document) {
+      const savedStatus = findItemStatus(document, suggestionId);
+
+      return {
+        document,
+        alreadyRecorded: false,
+        sameAction: true,
+        limitReached: false,
+        planCompleted:
+          (savedStatus?.actions?.length ?? 0) >= expectedActionCount,
+      };
+    }
+
+    // Create the first status entry when no status exists yet.
+    document = await AIInsights.findOneAndUpdate(
+      {
+        ...itemFilter,
+        itemStatuses: {
+          $not: {
+            $elemMatch: { suggestionId },
+          },
+        },
+      },
+      {
+        $push: {
+          itemStatuses: {
+            suggestionId,
+            status: expectedActionCount === 1 ? "applied" : "partially_applied",
+            plannedActionCount: expectedActionCount,
+            actions: [action],
+          },
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+      },
+    );
+
+    if (document) {
+      return {
+        document,
+        alreadyRecorded: false,
+        sameAction: true,
+        limitReached: false,
+        planCompleted: expectedActionCount === 1,
+      };
+    }
+
+    /**
+     * Another request may have created the status between our first update
+     * and the insert. Retry the atomic append before reporting a conflict.
+     */
+    document = await appendExistingAction(expectedActionCount - 1, "applied");
+
+    if (!document && expectedActionCount === 2) {
+      document = await appendExistingAction(0, "partially_applied");
+    }
+
+    if (document) {
+      const savedStatus = findItemStatus(document, suggestionId);
+
+      return {
+        document,
+        alreadyRecorded: false,
+        sameAction: true,
+        limitReached: false,
+        planCompleted:
+          (savedStatus?.actions?.length ?? 0) >= expectedActionCount,
+      };
+    }
+
+    // Determine why the action could not be recorded.
+    document = await AIInsights.findOne(identity);
+
+    if (!hasSuggestion(document, suggestionId)) {
+      return {
+        document: null,
+        alreadyRecorded: false,
+        sameAction: false,
+        limitReached: false,
+        planCompleted: false,
+      };
+    }
+
+    const existingStatus = findItemStatus(document, suggestionId);
+    const existingActions = existingStatus?.actions ?? [];
+
+    const duplicateAction = existingActions.find(
+      (entry) => String(entry.actionId) === String(actionId),
+    );
+
+    if (duplicateAction) {
+      const comparableDetails = (value) =>
+        value == null ? null : JSON.stringify(value);
+
+      const sameAction =
+        duplicateAction.actionType === actionType &&
+        String(duplicateAction.productId ?? "") === String(productId ?? "") &&
+        String(duplicateAction.variantId ?? "") === String(variantId ?? "") &&
+        String(duplicateAction.discountId ?? "") === String(discountId ?? "") &&
+        String(duplicateAction.offerId ?? "") === String(offerId ?? "") &&
+        String(duplicateAction.addonId ?? "") === String(addonId ?? "") &&
+        duplicateAction.previousValue === previousValue &&
+        duplicateAction.appliedValue === appliedValue &&
+        comparableDetails(duplicateAction.details) ===
+          comparableDetails(details);
+
+      return {
+        document,
+        alreadyRecorded: true,
+        sameAction,
+        limitReached: false,
+        planCompleted:
+          existingActions.length >=
+          (existingStatus.plannedActionCount ?? expectedActionCount),
+      };
+    }
+
+    const plannedCount = existingStatus?.plannedActionCount ?? null;
+    const planMismatch =
+      plannedCount !== null && plannedCount !== expectedActionCount;
+
+    return {
+      document,
+      alreadyRecorded: false,
+      sameAction: false,
+      limitReached: existingActions.length >= 2,
+      planCompleted:
+        plannedCount !== null && existingActions.length >= plannedCount,
+      planMismatch,
+      invalidTransition: ["dismissed", "disapproved"].includes(
+        existingStatus?.status,
+      ),
+    };
+  },
+
+  /**
    * Record an owner's review decision for a Sales Recommendation.
    *
    * Approval reveals the proposed solution in the frontend.
