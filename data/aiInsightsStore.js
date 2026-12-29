@@ -1054,6 +1054,7 @@ const aiInsightsStore = {
    * Record one successfully completed POS action for an insight suggestion.
    * A suggestion can have a maximum of two executable actions.
    */
+
   async recordCompletedAction(
     key,
     {
@@ -1072,6 +1073,7 @@ const aiInsightsStore = {
     },
   ) {
     const identity = keyOf(key);
+    const isMenuSuggestions = identity.section === "menu-suggestions";
 
     if (![1, 2].includes(expectedActionCount)) {
       throw new Error("expectedActionCount must be 1 or 2");
@@ -1212,21 +1214,48 @@ const aiInsightsStore = {
     /**
      * Append an action only when the existing count and planned count match.
      * The document filter and update happen atomically.
+     *
+     * Menu Suggestions retain their legacy "added" status and entity IDs
+     * when their action plan is fully completed.
      */
-    const appendExistingAction = async (expectedExistingCount, status) =>
-      AIInsights.findOneAndUpdate(
+    const appendExistingAction = async (expectedExistingCount, status) => {
+      const isFinalAction = expectedExistingCount + 1 === expectedActionCount;
+
+      const finalStatus = isMenuSuggestions && isFinalAction ? "added" : status;
+
+      const statusUpdates = {
+        "itemStatuses.$[entry].plannedActionCount": expectedActionCount,
+        "itemStatuses.$[entry].status": finalStatus,
+      };
+
+      if (isMenuSuggestions && isFinalAction) {
+        statusUpdates["itemStatuses.$[entry].addedAt"] = action.completedAt;
+
+        if (actionType === "catalogue-item-created" && productId) {
+          statusUpdates["itemStatuses.$[entry].addedProductId"] = productId;
+        }
+
+        if (["addon-created", "addon-added"].includes(actionType) && addonId) {
+          statusUpdates["itemStatuses.$[entry].addedAddonId"] = addonId;
+        }
+
+        // addon-added associates an existing product with the add-on.
+        if (actionType === "addon-added" && productId) {
+          statusUpdates["itemStatuses.$[entry].addedProductId"] = productId;
+        }
+      }
+
+      return AIInsights.findOneAndUpdate(
         buildExistingStatusFilter(expectedExistingCount),
         {
           $push: {
             "itemStatuses.$[entry].actions": action,
           },
-          $set: {
-            "itemStatuses.$[entry].plannedActionCount": expectedActionCount,
-            "itemStatuses.$[entry].status": status,
-          },
+          $set: statusUpdates,
         },
         updateOptions,
       );
+    };
 
     // The final action completes the plan.
     let document = await appendExistingAction(
@@ -1253,6 +1282,38 @@ const aiInsightsStore = {
     }
 
     // Create the first status entry when no status exists yet.
+    const planCompleted = expectedActionCount === 1;
+
+    const initialStatus =
+      isMenuSuggestions && planCompleted
+        ? "added"
+        : planCompleted
+          ? "applied"
+          : "partially_applied";
+
+    const initialStatusEntry = {
+      suggestionId,
+      status: initialStatus,
+      plannedActionCount: expectedActionCount,
+      actions: [action],
+    };
+
+    if (isMenuSuggestions && planCompleted) {
+      initialStatusEntry.addedAt = action.completedAt;
+
+      if (actionType === "catalogue-item-created" && productId) {
+        initialStatusEntry.addedProductId = productId;
+      }
+
+      if (["addon-created", "addon-added"].includes(actionType) && addonId) {
+        initialStatusEntry.addedAddonId = addonId;
+      }
+
+      if (actionType === "addon-added" && productId) {
+        initialStatusEntry.addedProductId = productId;
+      }
+    }
+
     document = await AIInsights.findOneAndUpdate(
       {
         ...itemFilter,
@@ -1264,12 +1325,7 @@ const aiInsightsStore = {
       },
       {
         $push: {
-          itemStatuses: {
-            suggestionId,
-            status: expectedActionCount === 1 ? "applied" : "partially_applied",
-            plannedActionCount: expectedActionCount,
-            actions: [action],
-          },
+          itemStatuses: initialStatusEntry,
         },
       },
       {
@@ -1284,7 +1340,7 @@ const aiInsightsStore = {
         alreadyRecorded: false,
         sameAction: true,
         limitReached: false,
-        planCompleted: expectedActionCount === 1,
+        planCompleted,
       };
     }
 
