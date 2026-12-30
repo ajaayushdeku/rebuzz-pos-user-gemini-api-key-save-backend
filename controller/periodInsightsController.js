@@ -1302,8 +1302,12 @@ const periodInsightsController = {
           "discount-created",
           "promotion-created",
         ],
-        "no-sales": ["price-updated", "promotion-created"],
-        "no-sales-items": ["price-updated", "promotion-created"],
+        "no-sales": ["price-updated", "discount-created", "promotion-created"],
+        "no-sales-items": [
+          "price-updated",
+          "discount-created",
+          "promotion-created",
+        ],
         "sales-recommendations": [
           "price-updated",
           "cost-price-updated",
